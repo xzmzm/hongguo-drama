@@ -1,4 +1,4 @@
-// Hongguo Drama 8.5 official release: server entry.
+// Hongguo Drama 8.6 official release: server entry.
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -212,3 +212,4 @@ if (require.main === module) {
   } catch (error) { console.error(safeError(error)); process.exitCode = 1; }
 }
 module.exports = { createApp, makeTask };
+

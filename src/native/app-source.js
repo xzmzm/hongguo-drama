@@ -18,6 +18,7 @@ const { prepareUsbSigner, signPlaybackRequest, usbSignerEnabled } = require('./u
 const { abortError, throwIfAborted, boundedSignal, networkFailure } = require('./request-signal');
 const sm3 = require('./sm3');
 const { normalizeDownloadQuality, meetsDownloadQuality } = require('./download-quality');
+const { normalizeCoverUrl } = require('./cover-url');
 const localId = () => String(1000000000000000n + BigInt('0x' + crypto.randomBytes(6).toString('hex')));
 const PROCESS_NONCE = crypto.randomBytes(18).toString('base64url');
 const PROCESS_STARTED = Date.now();
@@ -986,8 +987,7 @@ function videoDetailRequest(identity, seriesId) {
 }
 
 function safeDetailCover(value) {
-    const url = str(value).trim();
-    return /^https?:\/\//i.test(url) ? url : '';
+    return normalizeCoverUrl(str(value));
 }
 
 function detailContentType(value, fallback = '1004') {
