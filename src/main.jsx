@@ -21,4 +21,3 @@ initializeLanguage().then(() => ReactDOM.createRoot(document.getElementById('roo
     </ErrorBoundary>
   </React.StrictMode>
 ));
-
