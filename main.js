@@ -87,10 +87,20 @@ const rendererSecurity = require('./src/native/renderer-security').createRendere
 const attachFloatingPlayerWindow = require('./src/native/floating-player-window');
 const APP_VERSION = app.getVersion() || '1.0.0';
 
+// 从终端启动后关闭终端时，stdout/stderr 管道已断开，写日志会抛 EPIPE；日志失败不应让主进程崩溃。
+for (const stream of [process.stdout, process.stderr]) {
+  stream?.on?.('error', (error) => {
+    if (error?.code !== 'EPIPE' && error?.code !== 'ERR_STREAM_DESTROYED') throw error;
+  });
+}
 for (const level of ['log', 'warn', 'error']) {
   if (typeof console[level] !== 'function') continue;
   const write = console[level].bind(console);
-  console[level] = (...args) => write(...args.map(sanitizeLogValue));
+  console[level] = (...args) => {
+    try { write(...args.map(sanitizeLogValue)); } catch (error) {
+      if (error?.code !== 'EPIPE' && error?.code !== 'ERR_STREAM_DESTROYED') throw error;
+    }
+  };
 }
 
 const APP_TITLE = IS_PREVIEW ? '红果短剧预览' : '红果短剧';
