@@ -1,4 +1,4 @@
-// 红果短剧 9.2 正式版：桌面桥接入口，版本及发行状态见 package.json。
+// 红果短剧 9.4 正式发行：桌面桥接入口，版本及发行状态见 package.json。
 const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('electronAPI', {
@@ -11,6 +11,37 @@ contextBridge.exposeInMainWorld('electronAPI', {
     return () => ipcRenderer.removeListener('text-export-done', listener);
   },
   setStealthMode: enabled => ipcRenderer.invoke('set-stealth-mode', enabled),
+  getWindowOpacity: () => ipcRenderer.invoke('get-window-opacity'),
+  setWindowOpacity: value => ipcRenderer.invoke('set-window-opacity', value),
+  onWindowOpacityChanged: cb => {
+    const listener = (_event, state) => cb(state);
+    ipcRenderer.on('window-opacity-changed', listener);
+    return () => ipcRenderer.removeListener('window-opacity-changed', listener);
+  },
+  getMousePassthrough: () => ipcRenderer.invoke('get-mouse-passthrough'),
+  setMousePassthrough: enabled => ipcRenderer.invoke('set-mouse-passthrough', enabled),
+  toggleMousePassthrough: () => ipcRenderer.invoke('toggle-mouse-passthrough'),
+  setMousePassthroughKey: key => ipcRenderer.invoke('set-mouse-passthrough-key', key),
+  onMousePassthroughState: cb => {
+    const listener = (_event, state) => cb(state);
+    ipcRenderer.on('mouse-passthrough-state', listener);
+    return () => ipcRenderer.removeListener('mouse-passthrough-state', listener);
+  },
+  setKeepAwake: enabled => ipcRenderer.invoke('set-keep-awake', enabled),
+  getPortraitFit: () => ipcRenderer.invoke('get-portrait-fit'),
+  fitPortraitWindow: payload => ipcRenderer.invoke('fit-portrait-window', payload),
+  onPortraitFitState: cb => {
+    const listener = (_event, state) => cb(state);
+    ipcRenderer.on('portrait-fit-state', listener);
+    return () => ipcRenderer.removeListener('portrait-fit-state', listener);
+  },
+  onWindowLayoutChanged: cb => {
+    const listener = (_event, mode) => cb(mode);
+    ipcRenderer.on('window-layout-changed', listener);
+    return () => ipcRenderer.removeListener('window-layout-changed', listener);
+  },
+  saveVideoScreenshot: payload => ipcRenderer.invoke('save-video-screenshot', payload),
+  hideToTray: () => ipcRenderer.invoke('hide-to-tray'),
   setFloatingPlayerAspectRatio: (width, height) => ipcRenderer.send('floating-player-aspect-ratio', { width, height }),
   getBossKeyState: () => ipcRenderer.invoke('get-boss-key-state'),
   setBossKey: value => ipcRenderer.invoke('set-boss-key', value),
@@ -42,6 +73,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   rollbackSourcePack: () => ipcRenderer.invoke('rollback-source-pack'),
   getPlaybackSourceOrder: () => ipcRenderer.invoke('get-playback-source-order'),
   setPlaybackSourceOrder: order => ipcRenderer.invoke('set-playback-source-order', order),
+  testPlaybackSource: sourceId => ipcRenderer.invoke('test-playback-source', sourceId),
   onSourcePackStatus: cb => {
     const listener = (_event, status) => cb(status);
     ipcRenderer.on('source-pack-status', listener);
@@ -85,6 +117,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
 
   // 搜索（内嵌浏览器嗅探）
+  searchSuggest: (keyword) => ipcRenderer.invoke('search-suggest', keyword),
+  resolveShareLink: (text) => ipcRenderer.invoke('resolve-share-link', text),
+  generateShareLink: (payload) => ipcRenderer.invoke('generate-share-link', payload),
+  dislikeSeries: (seriesId, disliked) => ipcRenderer.invoke('dislike-series', seriesId, disliked),
+  saveTastePreferences: (payload) => ipcRenderer.invoke('save-taste-preferences', payload),
   searchSeries: (keyword, options) => ipcRenderer.invoke('search-series', keyword, options),
   searchSeriesMore: (keyword, options) => ipcRenderer.invoke('search-series-more', keyword, options),
   findSeriesSequels: (seriesId, options) => ipcRenderer.invoke('find-series-sequels', seriesId, options),
@@ -187,17 +224,44 @@ contextBridge.exposeInMainWorld('electronAPI', {
     return () => ipcRenderer.removeListener('watch-history-progress', listener);
   },
 
-  // 红果账号（网页扫码，只读同步 APP 观看记录）
+  // 红果账号
+  setProgressSync: (accountId, enabled) => ipcRenderer.invoke('set-progress-sync', accountId, enabled),
+  onAccountProgress: (cb) => {
+    const listener = (_event, data) => cb(data);
+    ipcRenderer.on('account-progress', listener);
+    return () => ipcRenderer.removeListener('account-progress', listener);
+  },
   getAccountStatus: () => ipcRenderer.invoke('get-account-status'),
   openAccountWebLogin: () => ipcRenderer.invoke('open-account-web-login'),
   startAccountLogin: () => ipcRenderer.invoke('start-account-login'),
   pollAccountLogin: (loginId) => ipcRenderer.invoke('poll-account-login', loginId),
   cancelAccountLogin: (loginId) => ipcRenderer.invoke('cancel-account-login', loginId),
+  getAccountLoginRegions: () => ipcRenderer.invoke('get-account-login-regions'),
+  sendAccountSmsCode: (payload) => ipcRenderer.invoke('send-account-sms-code', payload),
+  loginAccountSms: (payload) => ipcRenderer.invoke('login-account-sms', payload),
+  verifyAccountSmsMfa: () => ipcRenderer.invoke('verify-account-sms-mfa'),
+  cancelAccountSmsLogin: () => ipcRenderer.invoke('cancel-account-sms-login'),
   logoutAccount: () => ipcRenderer.invoke('logout-account'),
   getAccountHistory: (options) => ipcRenderer.invoke('get-account-history', options),
   getAccountFavorites: () => ipcRenderer.invoke('get-account-favorites'),
   setAccountFavorite: (seriesId, favorite) => ipcRenderer.invoke('set-account-favorite', seriesId, favorite),
   moveAccountFavorite: (options) => ipcRenderer.invoke('move-account-favorite', options),
+  createAccountFolder: (name) => ipcRenderer.invoke('create-account-folder', name),
+  renameAccountFolder: (folderId, name) => ipcRenderer.invoke('rename-account-folder', folderId, name),
+  deleteAccountFolders: (folderIds) => ipcRenderer.invoke('delete-account-folders', folderIds),
+  getAccountLikes: (options) => ipcRenderer.invoke('get-account-likes', options),
+  setSeriesLike: (options) => ipcRenderer.invoke('set-series-like', options),
+  getAccountReservations: (options) => ipcRenderer.invoke('get-account-reservations', options),
+  setSeriesReservation: (options) => ipcRenderer.invoke('set-series-reservation', options),
+  deleteAccountReservations: (itemIds) => ipcRenderer.invoke('delete-account-reservations', itemIds),
+  publishAccountInteraction: (options) => ipcRenderer.invoke('publish-account-interaction', options),
+  likeAccountInteraction: (options) => ipcRenderer.invoke('like-account-interaction', options),
+  deleteAccountInteraction: (options) => ipcRenderer.invoke('delete-account-interaction', options),
+  getAccountMessageUnread: () => ipcRenderer.invoke('get-account-message-unread'),
+  getAccountMessages: (options) => ipcRenderer.invoke('get-account-messages', options),
+  getCreatorProfile: (userId) => ipcRenderer.invoke('get-creator-profile', userId),
+  getCreatorWorks: (userId, cursor) => ipcRenderer.invoke('get-creator-works', userId, cursor),
+  setFollowCreator: (options) => ipcRenderer.invoke('set-follow-creator', options),
   playAccountFavorite: (seriesId) => ipcRenderer.invoke('play-account-favorite', seriesId),
   playAccountHistory: (seriesId) => ipcRenderer.invoke('play-account-history', seriesId),
   onAccountUpdated: (cb) => {
@@ -258,6 +322,19 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // 网络代理
   getProxyStatus: () => ipcRenderer.invoke('get-proxy-status'),
   testProxy: (draft) => ipcRenderer.invoke('test-proxy', draft),
+
+  // 一键诊断、修复、断链重连与 SQLite 待同步队列
+  relinkDownloads: (customDir) => ipcRenderer.invoke('relink-downloads', customDir),
+  diagnoseLocalPlay: () => ipcRenderer.invoke('diagnose-local-play'),
+  fixLoopbackProxy: () => ipcRenderer.invoke('fix-loopback-proxy'),
+  openFirewallSettings: () => ipcRenderer.invoke('open-firewall-settings'),
+  getHevcCache: () => ipcRenderer.invoke('hevc-cache-get'),
+  setHevcCache: (entry) => ipcRenderer.invoke('hevc-cache-set', entry),
+  getMediaStreamStats: () => ipcRenderer.invoke('media-stream-stats'),
+  getSqliteStatus: () => ipcRenderer.invoke('sqlite-status'),
+  listPendingSync: (kind) => ipcRenderer.invoke('sqlite-pending-list', kind),
+  enqueuePendingSync: (item) => ipcRenderer.invoke('sqlite-pending-enqueue', item),
+  flushPendingSync: () => ipcRenderer.invoke('sqlite-pending-flush'),
 
   // 下载管理
   getDownloadTasks: (options) => ipcRenderer.invoke('get-download-tasks', options),

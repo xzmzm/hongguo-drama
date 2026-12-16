@@ -1766,7 +1766,24 @@ async function mount(file, api, props = {}, storage = null) {
     await ui.flush();
     // Initial target can commit before mount returns.
     ui.setProps({ target: targets.at(-1) || null }); await ui.flush();
-    return { api, ui, targets, navigations, player: () => ui.find(n => n.props.immersive === true) };
+    return {
+      api, ui, targets, navigations,
+      player: () => ui.find(n => n.props.immersive === true),
+      openDislike: async () => {
+        const feed = ui.find(n => typeof n.props.className === 'string' && n.props.className.includes('immersive-feed'));
+        if (feed.props.ref && !feed.props.ref.current) {
+          feed.props.ref.current = {
+            getBoundingClientRect: () => ({ left: 0, top: 0, width: 1200, height: 800 }),
+            addEventListener() {},
+            removeEventListener() {},
+          };
+        }
+        feed.props.onContextMenu({ preventDefault() {}, clientX: 100, clientY: 100, target: {} });
+        await ui.flush();
+        return ui.button('不喜欢');
+      },
+      favoriteButton: () => ui.find(n => n.type === 'button' && n.props['aria-label'] === '已收藏'),
+    };
   }
   await test('immersive preparation stays local and hiding rolls back when the next drama fails', async () => {
     let fail = false;
@@ -1776,7 +1793,7 @@ async function mount(file, api, props = {}, storage = null) {
       assert.ok(previous);
       assert.equal(h.navigations.length, 0, 'immersive requests must not send IPC navigation');
       fail = true;
-      await h.ui.button('不想看').props.onClick(); await h.ui.flush();
+      await (await h.openDislike()).props.onClick(); await h.ui.flush();
       assert.equal(h.targets.at(-1)?.seriesId, previous);
       assert.equal(h.player()?.props.target.seriesId, previous);
       assert.equal(h.ui.localStorage.getItem('hongguo:immersive-hidden:v1'), null);
@@ -1792,7 +1809,8 @@ async function mount(file, api, props = {}, storage = null) {
     try {
       const previous = h.targets.at(-1)?.seriesId;
       waiting = true;
-      const request = h.ui.button('不想看').props.onClick(); await h.ui.flush();
+      const dislike = await h.openDislike();
+      const request = dislike.props.onClick(); await h.ui.flush();
       assert.equal(h.ui.localStorage.getItem('hongguo:immersive-hidden:v1'), null);
       assert.equal(h.player()?.props.target.seriesId, previous);
       pending.resolve(ok({ series_id: nextId, episodes: [{ vid_index: 1 }] }));
@@ -1807,7 +1825,7 @@ async function mount(file, api, props = {}, storage = null) {
     try {
       h.ui.button('关注').props.onClick(); await h.ui.flush();
       const previous = h.targets.at(-1).seriesId;
-      await h.ui.button('已收藏').props.onClick(); await h.ui.flush();
+      await h.favoriteButton().props.onClick(); await h.ui.flush();
       if (count === 1) {
         assert.equal(h.player(), undefined);
         assert.equal(h.targets.at(-1), null, 'empty follow list clears target');
@@ -1855,7 +1873,7 @@ async function mount(file, api, props = {}, storage = null) {
   await test('immersive restored hidden entries keep the existing playback selection', async () => {
     const h = await immersiveFixture();
     try {
-      await h.ui.button('不想看').props.onClick(); await h.ui.flush();
+      await (await h.openDislike()).props.onClick(); await h.ui.flush();
       const current = h.targets.at(-1)?.seriesId;
       assert.ok(current);
       assert.equal(h.player()?.props.target.seriesId, current);
@@ -1908,6 +1926,31 @@ async function mount(file, api, props = {}, storage = null) {
       assert.ok(!ui.text().includes('APP 还没有观看记录。'));
       const calendar = ui.find(node => node.props?.embedded === true);
       assert.equal(calendar?.props.active, false, 'hidden favorites panel must remain inactive');
+    } finally { ui.unmount(); }
+  });
+  await test('account progress needs an explicit opt-in and shows the last upload', async () => {
+    const changes = [];
+    let report;
+    const ui = await mount('AccountManagement', {
+      getAccountStatus: async () => ({ success: true, signedIn: true, account: { id: '42', nickname: '测试账号' } }),
+      getAccountHistory: async () => ({ success: true, signedIn: true, results: [] }),
+      onAccountProgress: cb => { report = cb; },
+      setProgressSync: async (id, enabled) => {
+        changes.push([id, enabled]);
+        return { success: true, progress: { syncId: 'session' } };
+      },
+    });
+    try {
+      await ui.flush();
+      const checkbox = () => ui.find(node => node.props?.type === 'checkbox');
+      assert.equal(checkbox().props.checked, false);
+      await checkbox().props.onChange({ target: { checked: true } });
+      await ui.flush();
+      assert.deepEqual(changes, [['42', true]]);
+      assert.equal(checkbox().props.checked, true);
+      report({ syncId: 'session', lastUpload: { title: '春日来信', index: 3, seconds: 19 } });
+      await ui.flush();
+      assert.ok(ui.text().includes('最近上报成功 · 《春日来信》第 3 集 19 秒'));
     } finally { ui.unmount(); }
   });
   await test('account history formats elapsed time as minutes and seconds', async () => {
