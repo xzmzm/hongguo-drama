@@ -79,7 +79,7 @@ let child, cdp;
     const evaluate = expression => cdp.evaluate(expression);
     await until(() => evaluate('Boolean(window.electronAPI && document.querySelector("#root")?.children.length)'));
     const info = await evaluate('window.electronAPI.getAppInfo()');
-    assert.equal(path.resolve(info.dataDir).toLowerCase(), profile.toLowerCase());
+    assert.equal(fs.realpathSync(info.dataDir).toLowerCase(), fs.realpathSync(profile).toLowerCase());
     assert.equal((await evaluate('window.electronAPI.getSettings()')).usb_signer, false);
     result.defaultOff = true;
     assert.equal((await evaluate('window.electronAPI.saveSettings({usb_signer:"true"})')).success, false);
@@ -134,7 +134,7 @@ let child, cdp;
     }, 180000);
     const relative = path.relative(downloads, task.savePath);
     assert.ok(relative && !relative.startsWith('..') && !path.isAbsolute(relative));
-    const probe = JSON.parse(execFileSync(path.join(root, 'build/ffmpeg/ffprobe.exe'),
+    const probe = JSON.parse(execFileSync(path.join(root, 'build/ffmpeg', ...(process.platform === 'win32' ? ['ffprobe.exe'] : [`${process.platform}-${process.arch}`, 'ffprobe'])),
         ['-v', 'error', '-show_streams', '-show_format', '-of', 'json', task.savePath], { encoding: 'utf8', windowsHide: true }));
     const video = probe.streams.find(stream => stream.codec_type === 'video');
     assert.ok(video && Math.min(video.width, video.height) >= 1080 && Number(probe.format.duration) > 10);
