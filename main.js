@@ -596,6 +596,10 @@ function loadSeriesRegistry() {
 function saveSeriesRegistry() {
   invalidateSeriesProgress();
   store.saveSeries(seriesRegistry);
+  if (typeof store.getSeries === 'function') {
+    const saved = store.getSeries();
+    if (Array.isArray(saved)) seriesRegistry = saved;
+  }
 }
 
 /**
@@ -2272,7 +2276,7 @@ ipcMain.handle('find-series-sequels', async (_event, seriesId, options = {}) => 
   const entry = seriesRegistry.find(item => String(item.series_id) === String(seriesId));
   if (!entry) return { success: false, results: [], error: '未找到该剧档案，请先打开剧集详情。' };
   const deadline = Date.now() + 22000;
-  const direction = options?.direction === 'prev' ? 'prev' : 'next';
+  const direction = options?.direction === 'prev' ? 'prev' : options?.direction === 'all' ? 'all' : 'next';
   return seriesSearch.findSeriesSequels(entry, seriesRegistry.filter(item => !item.forgotten),
     (kw, call) => searchAtSource(kw, { source: watchHistory.sourceOf(String(entry.series_id)), deadline, ...(call || {}) }),
     { localOnly: options?.localOnly === true, direction, deadline });
@@ -2329,20 +2333,41 @@ ipcMain.handle('remove-series', async (event, seriesId) => {
   return { success: true };
 });
 
-/** 保留播放与文件索引，仅从可恢复的列表中永久移除。 */
+/** 保留播放与文件索引，仅从可恢复的列表中永久移除，并清空冗余分集载荷释放本地记录体积。 */
 ipcMain.handle('forget-series', async (_event, seriesId, options = {}) => {
   try {
     const sid = String(seriesId);
     if (!seriesRegistry.some(entry => String(entry.series_id) === sid)) return { success: false, error: '未找到该剧' };
     if (options.clearCache === true) await clearSeriesPlaybackCache(sid);
-    const next = seriesRegistry.map(entry => String(entry.series_id) === sid ? { ...entry, dismissed: true, forgotten: true } : entry);
+    const next = seriesRegistry.map(entry => String(entry.series_id) === sid
+      ? { ...entry, episodes: [], dismissed: true, forgotten: true }
+      : entry);
     store.saveSeries(next);
     seriesRegistry = next;
     return { success: true };
   } catch (error) { return { success: false, error: error.message }; }
 });
 
-/** 批量移除没有下载过任何一集的短剧（清理浏览时留下的空档案） */
+/** 批量永久移除全部当前剧库记录（不删除本地已下载视频文件）。 */
+ipcMain.handle('forget-all-series', async (_event, options = {}) => {
+  try {
+    const activeEntries = seriesRegistry.filter(entry => !entry.dismissed && !entry.forgotten);
+    if (!activeEntries.length) return { success: true, count: 0 };
+    if (options.clearCache === true) {
+      for (const entry of activeEntries) {
+        await clearSeriesPlaybackCache(String(entry.series_id)).catch(() => {});
+      }
+    }
+    const next = seriesRegistry.map(entry => (!entry.dismissed && !entry.forgotten)
+      ? { ...entry, episodes: [], dismissed: true, forgotten: true }
+      : entry);
+    store.saveSeries(next);
+    seriesRegistry = next;
+    return { success: true, count: activeEntries.length };
+  } catch (error) { return { success: false, error: error.message }; }
+});
+
+/** 批量移除没有下载过任何一集的短剧（清理浏览时留下的空档案并释放冗余分集载荷） */
 ipcMain.handle('purge-empty-series', async () => {
   let removed = 0;
   for (const s of seriesRegistry) {
@@ -2353,6 +2378,7 @@ ipcMain.handle('purge-empty-series', async () => {
     });
     if (!hasDiskFile && !files.scanFailed) {
       s.dismissed = true;
+      if (Array.isArray(s.episodes) && s.episodes.length > 0) s.episodes = [];
       removed++;
     }
   }
@@ -3570,7 +3596,23 @@ ipcMain.handle('warm-series-progress', async (_event, seriesId) => {
 
 ipcMain.handle('get-series-episodes', async (event, seriesId) => {
   try {
-    const data = await seriesEpisodesData(String(seriesId));
+    const sid = String(seriesId);
+    let data = await seriesEpisodesData(sid);
+    if ((!Array.isArray(data?.episodes) || data.episodes.length === 0)
+      && typeof hongguo?.fetchEpisodeList === 'function') {
+      const entry = seriesRegistry.find(item => String(item.series_id) === sid);
+      if (entry && (!Array.isArray(entry.episodes) || entry.episodes.length === 0)) {
+        try {
+          const refreshed = await hongguo.fetchEpisodeList(sid);
+          if (refreshed && Array.isArray(refreshed.episodes) && refreshed.episodes.length > 0) {
+            upsertSeriesRegistry({ ...refreshed, series_id: refreshed.series_id || sid });
+            data = await seriesEpisodesData(sid);
+          }
+        } catch (refreshError) {
+          console.warn('[Player] 补拉已清理分集失败:', refreshError.message);
+        }
+      }
+    }
     return { success: true, data };
   } catch (error) {
     console.error('[Player] 读取分集失败:', error.message);
@@ -3588,7 +3630,7 @@ ipcMain.handle('save-playback-position', async (event, seriesId, vidIndex, curre
         map[sid] = watchHistory.recordPlayback(map[sid], series, Number(vidIndex), Number(currentTime), Date.now(), metadata);
       });
     }
-    if (metadata?.syncId && watchHistory.sourceOf(sid) === 'hongguo') {
+    if (metadata?.syncId && watchHistory.sourceOf(sid) === 'hongguo' && getCurrentSettings().pure_watch_mode !== true) {
       accountController.reportProgress(metadata.syncId, series, Number(vidIndex), Number(currentTime), metadata.duration)
         ?.catch(() => console.warn('[Account] 待同步进度保存失败'));
     }
@@ -3600,8 +3642,10 @@ ipcMain.handle('save-playback-position', async (event, seriesId, vidIndex, curre
 
 ipcMain.handle('get-playback-position', async (event, seriesId) => {
   const sid = String(seriesId);
-  const accountResume = accountController.takeResumePosition(sid);
-  if (accountResume) return accountResume;
+  if (getCurrentSettings().pure_watch_mode !== true) {
+    const accountResume = accountController.takeResumePosition(sid);
+    if (accountResume) return accountResume;
+  }
   const map = store.getPlayback() || {};
   return map[sid] || null;
 });
@@ -5498,6 +5542,7 @@ accountController = createAccountController({
   safeMessage: accountSafeMessage,
   hongguo,
   getSeriesRegistry: () => seriesRegistry,
+  getPlayback: () => store.getPlayback(),
   upsertSeriesRegistry,
   saveSeriesRegistry,
   navigateToPlayer,
@@ -5512,7 +5557,7 @@ ipcMain.handle('select-folder', async () => {
   return result.filePaths[0];
 });
 
-const SETTINGS_KEYS = ['root', 'name_format', 'max_concurrent', 'download_quality', 'download_metadata', 'export_text', 'auto_delete_watched', 'compat_mode', 'background_compat_transcode', 'lights_off_mode', 'tray_enabled', 'mouse_passthrough_key', 'auto_next_season', 'taste_prefer_tags', 'taste_block_tags', 'disliked_series_ids', 'fast_conversion', 'cache_next_episode', 'playback_source_order', 'playback_disabled_sources', 'picture_in_picture_mode', 'stealth_wake_region', 'show_danmaku_controls', 'app_updates_enabled', 'watch_updates_enabled', 'watch_sequels_enabled', 'watch_notifications_enabled', 'search_app_enabled', 'fast_cdn_host', 'usb_signer', 'proxy_enabled', 'proxy_mode', 'proxy_host', 'proxy_port', 'proxy_username', 'proxy_password'];
+const SETTINGS_KEYS = ['root', 'name_format', 'max_concurrent', 'download_quality', 'download_metadata', 'export_text', 'auto_delete_watched', 'compat_mode', 'background_compat_transcode', 'lights_off_mode', 'pure_watch_mode', 'tray_enabled', 'mouse_passthrough_key', 'auto_next_season', 'taste_prefer_tags', 'taste_block_tags', 'disliked_series_ids', 'fast_conversion', 'cache_next_episode', 'playback_source_order', 'playback_disabled_sources', 'picture_in_picture_mode', 'stealth_wake_region', 'show_danmaku_controls', 'app_updates_enabled', 'watch_updates_enabled', 'watch_sequels_enabled', 'watch_notifications_enabled', 'search_app_enabled', 'fast_cdn_host', 'usb_signer', 'proxy_enabled', 'proxy_mode', 'proxy_host', 'proxy_port', 'proxy_username', 'proxy_password'];
 
 function normalizeTextExportKinds(value) {
   return { danmaku: value?.danmaku === true, comments: value?.comments === true, reviews: value?.reviews === true };
@@ -5530,6 +5575,7 @@ function applyEditableSettings(current, incoming) {
   if (Object.prototype.hasOwnProperty.call(source, 'fast_conversion') && typeof source.fast_conversion !== 'boolean') throw new Error('显卡加速设置必须为开关值');
   if (Object.prototype.hasOwnProperty.call(source, 'usb_signer') && typeof source.usb_signer !== 'boolean') throw new Error('USB 手机签名设置必须为开关值');
   if (Object.prototype.hasOwnProperty.call(source, 'lights_off_mode') && typeof source.lights_off_mode !== 'boolean') throw new Error('关灯模式设置必须为开关值');
+  if (Object.prototype.hasOwnProperty.call(source, 'pure_watch_mode') && typeof source.pure_watch_mode !== 'boolean') throw new Error('纯刷剧模式设置必须为开关值');
   if (Object.prototype.hasOwnProperty.call(source, 'background_compat_transcode') && typeof source.background_compat_transcode !== 'boolean') throw new Error('后台预转码设置必须为开关值');
   if (Object.prototype.hasOwnProperty.call(source, 'tray_enabled') && typeof source.tray_enabled !== 'boolean') throw new Error('托盘常驻设置必须为开关值');
   if (Object.prototype.hasOwnProperty.call(source, 'auto_next_season') && typeof source.auto_next_season !== 'boolean') throw new Error('自动检索下一季设置必须为开关值');
@@ -6161,7 +6207,7 @@ ipcMain.handle('get-storage-usage', async () => {
       series.push({
         series_id: target.series_id,
         series_title: target.series_title || entry?.series_title || '',
-        total: (entry?.episodes || []).length,
+        total: Number(entry?.total) || (entry?.episodes || []).length,
         files,
         bytes,
         merged,
@@ -6579,6 +6625,7 @@ function applyInterfaceLanguage(language) {
   const label = (zhCN, en, zhTW = zhCN) => language === 'en' ? en : language === 'zh-TW' ? zhTW : zhCN;
   const appName = label(APP_TITLE, IS_PREVIEW ? 'Hongguo Drama Preview' : 'Hongguo Drama', IS_PREVIEW ? '紅果短劇預覽版' : '紅果短劇');
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.setTitle?.(appName);
+  if (typeof desktopUx !== 'undefined') desktopUx?.setInterfaceLanguage?.(language);
   if (process.platform !== 'darwin') return;
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     { label: appName, submenu: [
@@ -6701,6 +6748,7 @@ const desktopUx = createDesktopUxController({
     return state?.enabled ? state.accelerator : '';
   },
   getWindowLayout: () => windowLayout,
+  getAppTitle: (lang) => (lang === 'en' ? (IS_PREVIEW ? 'Hongguo Drama Preview' : 'Hongguo Drama') : lang === 'zh-TW' ? (IS_PREVIEW ? '紅果短劇預覽版' : '紅果短劇') : APP_TITLE),
   onPortraitFitApply: ({ previousBounds, previousLayout, bounds }) => {
     const win = mainWindow;
     if (!win || win.isDestroyed()) return;

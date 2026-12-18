@@ -85,7 +85,7 @@ let child, cdp;
     assert.equal((await evaluate('window.electronAPI.saveSettings({usb_signer:"true"})')).success, false);
     stage('save-toggle-through-settings-ui');
     assert.equal(await evaluate(`(() => {
-        const button = [...document.querySelectorAll('button.sidebar-item')].find(el => /^(设置|Settings)$/.test(el.textContent.trim()));
+        const button = [...document.querySelectorAll('button.sidebar-item')].find(el => /^(软件设置|軟體設定|设置|App Settings|Settings)$/.test(el.textContent.trim()));
         button?.click(); return !!button;
     })()`), true);
     await until(() => evaluate('!!document.querySelector(\'[aria-label="USB 手机签名"],[aria-label="USB phone signing"]\')'));
