@@ -56,6 +56,34 @@ const PLAYBACK_DEVICE = { ...DEVICE, version_code: '74332', version_name: '7.4.3
     manifest_version_code: '74332', update_version_code: '74332', pv_player: '74332' };
 const PLAYBACK_UA = VIDEO_UA.replace(DEVICE.version_code, PLAYBACK_DEVICE.version_code);
 
+function identityProfileParams(identity) {
+    const profile = playbackDevice.getDeviceProfileForIdentity?.(identity);
+    if (!profile) {
+        return {
+            device_type: DEVICE.device_type,
+            device_brand: DEVICE.device_brand,
+            os_version: DEVICE.os_version,
+            os_api: DEVICE.os_api,
+            resolution: DEVICE.resolution,
+            dpi: DEVICE.dpi,
+        };
+    }
+    return {
+        device_type: profile.device_model,
+        device_brand: profile.device_brand,
+        os_version: String(profile.os_version),
+        os_api: String(profile.os_api),
+        resolution: String(profile.resolution || '').replace('x', '*'),
+        dpi: String(profile.density_dpi),
+    };
+}
+
+function buildProfileUserAgent(identity, versionCode = '71332') {
+    const profile = playbackDevice.getDeviceProfileForIdentity?.(identity);
+    if (!profile) return VIDEO_UA.replace('71332', String(versionCode));
+    return `com.phoenix.read/${versionCode} (Linux; U; Android ${profile.os_version}; zh_CN; ${profile.device_model}; Build/${profile.build_id}; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)`;
+}
+
 function beginPlaybackV8Probe() {
     if (Date.now() < playbackV8CooldownUntil) return { skip: true };
     if (playbackV8Probe) return { waiting: playbackV8Probe };
@@ -258,7 +286,7 @@ function playbackRequest(payload, identity, videoId = '', routeId = 'legacy') {
         ? { aid: '8662', app_name: 'novelread', version_code: '74332', version_name: '7.4.3.32',
             channel: 'vivo_8662_64', device_platform: 'android', device_type: 'PGT-AN10', os_version: '12',
             update_version_code: '74332', iid: identity.iid, cdid: identity.cdid, device_id: identity.device_id }
-        : { ...PLAYBACK_DEVICE, ...identity };
+        : { ...PLAYBACK_DEVICE, ...identityProfileParams(identity), iid: identity.iid, cdid: identity.cdid, device_id: identity.device_id };
     const base = videoId
         ? (routeId === 'player_a' ? PLAYER_API.replace('sinfonlineb.', 'sinfonlinea.') : PLAYER_API)
         : VIDEO_API;
@@ -320,13 +348,14 @@ function preloadRequest(identity, videoId, contentType = '1004', routeId = 'prel
         dr_scene: 'preload',
     }, route.body));
     const body = gzipSync(Buffer.from(payload));
+    const fp = identityProfileParams(identity);
     return signedRoute(PRELOAD_API, {
             aid: '8662', app_name: 'novelread', version_code: '74532', version_name: '7.4.5.32',
             update_version_code: '74532', manifest_version_code: '74532', os: 'android', ssmix: 'a',
-            channel: 'update_64', device_platform: 'android', device_type: '25053RT47C',
-            device_brand: 'Redmi', os_version: '16', os_api: '36', ac: 'wifi', language: 'zh',
+            channel: 'update_64', device_platform: 'android', device_type: fp.device_type,
+            device_brand: fp.device_brand, os_version: fp.os_version, os_api: fp.os_api, ac: 'wifi', language: 'zh',
             host_abi: 'arm64-v8a', iid: identity.iid, cdid: identity.cdid, device_id: identity.device_id,
-        }, body, route, { field21: 312 });
+        }, body, { ...route, headers: { 'User-Agent': buildProfileUserAgent(identity, '74532'), ...(route.headers || {}) } }, { field21: 312 });
 }
 
 function videoTabRequest(identity, videoId, routeId = 'video_tab', defaultAuth = 'player', host = '') {
@@ -1094,10 +1123,13 @@ function parseAppPlayModel(info, vid, options, inline, requireEncryptionMetadata
     const requestedQuality = normalizeDownloadQuality(options.quality);
     const allowLowerQuality = options.allowLowerQuality === true && requestedQuality !== 'auto';
     const preferH264 = options.preferH264 === true;
+    const preferHevc = !preferH264 && options.preferCodec === 'hevc';
     if (!info) throw Object.assign(new Error('App 接口未返回本集片源模型'), { code: 'MISSING_MODEL' });
     const compatibleRows = Object.values(info?.video_list || {}).filter(item => item && (item.main_url || item.backup_url || Array.isArray(item.backup_url_list))).map(item => {
         const codec = str(item.codec_type || item.video_meta?.codec_type).toLowerCase();
-        const codecRank = ['h264', 'avc', 'avc1'].includes(codec) ? 0 : ['hevc', 'h265', 'hvc1', 'hev1', 'bytevc1'].includes(codec) ? 1 : codec === 'bytevc2' ? 2 : 3;
+        const isH264 = ['h264', 'avc', 'avc1'].includes(codec);
+        const isHevc = ['hevc', 'h265', 'hvc1', 'hev1', 'bytevc1'].includes(codec);
+        const codecRank = isH264 ? (preferHevc ? 1 : 0) : isHevc ? (preferHevc ? 0 : 1) : codec === 'bytevc2' ? 2 : 3;
         const quality = str(item.quality_desc || item.definition || item.video_meta?.definition || item.height || item.vheight);
         const meta = item.video_meta || {};
         const [width, height] = [[item.vwidth, item.vheight], [item.width, item.height], [meta.vwidth, meta.vheight], [meta.width, meta.height]]
@@ -1218,13 +1250,14 @@ function videoDetailRequest(identity, seriesId, host = '', auth = 'player') {
         },
     });
     const body = gzipSync(Buffer.from(payload));
+    const fp = identityProfileParams(identity);
     return signedRoute(apiUrl, {
         aid: '8662', app_name: 'novelread', version_code: '74532', version_name: '7.4.5.32',
         update_version_code: '74532', manifest_version_code: '74532', os: 'android', ssmix: 'a',
-        channel: 'update_64', device_platform: 'android', device_type: '25053RT47C',
-        device_brand: 'Redmi', os_version: '16', os_api: '36', ac: 'wifi', language: 'zh',
+        channel: 'update_64', device_platform: 'android', device_type: fp.device_type,
+        device_brand: fp.device_brand, os_version: fp.os_version, os_api: fp.os_api, ac: 'wifi', language: 'zh',
         host_abi: 'arm64-v8a', iid: identity.iid, cdid: identity.cdid, device_id: identity.device_id,
-    }, body, { auth }, auth === 'v5' ? { field21: 312 } : {});
+    }, body, { auth, headers: { 'User-Agent': buildProfileUserAgent(identity, '74532') } }, auth === 'v5' ? { field21: 312 } : {});
 }
 
 function safeDetailCover(value) {
