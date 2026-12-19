@@ -324,8 +324,6 @@ function getDefaultSettings() {
     search_app_enabled: false,
     // 海外加速：在线播放/下载优先改用 fqnovelvod.com 线路，失败自动回退原地址。
     fast_cdn_host: false,
-    // 可选：通过已授权的 USB 手机签名；默认关闭，不启动 adb。
-    usb_signer: false,
     // ===== 网络代理 =====
     // proxy_enabled: 是否启用代理（关闭时忽略系统代理，直连）
     // proxy_mode:    system=跟随系统/环境变量 · custom=手动指定 · direct=强制直连
@@ -396,7 +394,6 @@ function getCurrentSettings() {
   const merged = { ...getDefaultSettings(), ...saved };
   merged.stealth_wake_region = normalizeStealthWakeRegion(merged.stealth_wake_region);
   merged.fast_conversion = merged.fast_conversion === true;
-  merged.usb_signer = merged.usb_signer === true;
   merged.lights_off_mode = merged.lights_off_mode === true;
   merged.background_compat_transcode = merged.background_compat_transcode === true;
   if (typeof normalizeDownloadCodec === 'function') {
@@ -5629,7 +5626,7 @@ ipcMain.handle('select-folder', async () => {
   return result.filePaths[0];
 });
 
-const SETTINGS_KEYS = ['root', 'name_format', 'max_concurrent', 'download_quality', 'download_codec', 'download_allow_lower_quality', 'download_metadata', 'export_text', 'auto_delete_watched', 'compat_mode', 'background_compat_transcode', 'lights_off_mode', 'pure_watch_mode', 'tray_enabled', 'mouse_passthrough_key', 'auto_next_season', 'taste_prefer_tags', 'taste_block_tags', 'disliked_series_ids', 'fast_conversion', 'cache_next_episode', 'playback_source_order', 'playback_disabled_sources', 'picture_in_picture_mode', 'stealth_wake_region', 'show_danmaku_controls', 'app_updates_enabled', 'watch_updates_enabled', 'watch_sequels_enabled', 'watch_notifications_enabled', 'search_app_enabled', 'fast_cdn_host', 'usb_signer', 'proxy_enabled', 'proxy_mode', 'proxy_host', 'proxy_port', 'proxy_username', 'proxy_password'];
+const SETTINGS_KEYS = ['root', 'name_format', 'max_concurrent', 'download_quality', 'download_codec', 'download_allow_lower_quality', 'download_metadata', 'export_text', 'auto_delete_watched', 'compat_mode', 'background_compat_transcode', 'lights_off_mode', 'pure_watch_mode', 'tray_enabled', 'mouse_passthrough_key', 'auto_next_season', 'taste_prefer_tags', 'taste_block_tags', 'disliked_series_ids', 'fast_conversion', 'cache_next_episode', 'playback_source_order', 'playback_disabled_sources', 'picture_in_picture_mode', 'stealth_wake_region', 'show_danmaku_controls', 'app_updates_enabled', 'watch_updates_enabled', 'watch_sequels_enabled', 'watch_notifications_enabled', 'search_app_enabled', 'fast_cdn_host', 'proxy_enabled', 'proxy_mode', 'proxy_host', 'proxy_port', 'proxy_username', 'proxy_password'];
 
 function normalizeTextExportKinds(value) {
   return { danmaku: value?.danmaku === true, comments: value?.comments === true, reviews: value?.reviews === true };
@@ -5645,7 +5642,6 @@ function settingsForRenderer(settings) {
 function applyEditableSettings(current, incoming) {
   const source = normalizeProxySettings(incoming && typeof incoming === 'object' ? incoming : {});
   if (Object.prototype.hasOwnProperty.call(source, 'fast_conversion') && typeof source.fast_conversion !== 'boolean') throw new Error('显卡加速设置必须为开关值');
-  if (Object.prototype.hasOwnProperty.call(source, 'usb_signer') && typeof source.usb_signer !== 'boolean') throw new Error('USB 手机签名设置必须为开关值');
   if (Object.prototype.hasOwnProperty.call(source, 'lights_off_mode') && typeof source.lights_off_mode !== 'boolean') throw new Error('关灯模式设置必须为开关值');
   if (Object.prototype.hasOwnProperty.call(source, 'pure_watch_mode') && typeof source.pure_watch_mode !== 'boolean') throw new Error('纯刷剧模式设置必须为开关值');
   if (Object.prototype.hasOwnProperty.call(source, 'download_allow_lower_quality') && typeof source.download_allow_lower_quality !== 'boolean') throw new Error('下载画质自动降级设置必须为开关值');
@@ -7288,7 +7284,6 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
   try {
     const dataFile = path.join(app.getPath('userData'), 'data.json');
     store.init(dataFile, { safeStorage });
-    require('./src/native/usb-signer').configureUsbSigner({ isEnabled: () => getCurrentSettings().usb_signer === true });
     try {
       sqliteStore = createSqliteStore(app.getPath('userData'));
       sqliteStore.importLegacyJsonIfEmpty();

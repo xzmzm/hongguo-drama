@@ -14,7 +14,6 @@ const sdkPlayback = require('./sdk-playback');
 const sourcePolicy = require('./source-policy');
 const { signPlayer } = require('./playback-signature');
 const { signPlaybackV5 } = require('./playback-v5');
-const { prepareUsbSigner, signPlaybackRequest, usbSignerEnabled } = require('./usb-signer');
 const { abortError, throwIfAborted, boundedSignal, networkFailure } = require('./request-signal');
 const sm3 = require('./sm3');
 const { normalizeDownloadQuality, meetsDownloadQuality } = require('./download-quality');
@@ -291,35 +290,6 @@ function playbackRequest(payload, identity, videoId = '', routeId = 'legacy') {
         ? (routeId === 'player_a' ? PLAYER_API.replace('sinfonlineb.', 'sinfonlinea.') : PLAYER_API)
         : VIDEO_API;
     return signedRoute(base, values, body, route);
-}
-
-const VIDEO_TAB_DEVICE = { ...DEVICE, version_code: '73932', version_name: '7.3.9.32',
-    manifest_version_code: '73932', update_version_code: '73932', pv_player: '73932' };
-
-// Optional USB phone signing signs only the older request family; used solely when enabled.
-function usbPlaybackRequest(payload, identity, videoId = '') {
-    // Sign the final query and actual gzip body; other API families retain their original signer.
-    const body = videoId ? null : gzipSync(Buffer.from(payload));
-    const requestTicket = Date.now(), khronos = Math.floor(requestTicket / 1000);
-    const device = { ...(videoId ? VIDEO_TAB_DEVICE : PLAYBACK_DEVICE), ...identity };
-    const values = videoId ? { video_id: videoId, video_id_type: '0', device_level: '1',
-        need_all_video_definition: '1', need_mp4_align: '0', use_os_player: '0',
-        video_platform: '1024', source: '0', from_video_id: '' } : {};
-    const query = pythonUrlEncode({ ...device, ...values, ts: String(khronos), _rticket: String(requestTicket) });
-    const url = `${videoId ? VIDEO_TAB_API : VIDEO_API}?${query}`;
-    const signature = signPlayer({ query, body, ts: khronos });
-    const headers = {
-        'User-Agent': VIDEO_UA.replace(DEVICE.version_code, device.version_code), Accept: 'application/json; charset=utf-8,application/x-protobuf',
-        'x-ss-req-ticket': signature['x-ss-req-ticket'], 'sdk-version': '2', 'x-xs-from-web': '0',
-        'passport-sdk-version': videoId ? '50561' : '5051452', 'x-ss-dp': String(device.aid),
-        'x-khronos': signature['x-khronos'],
-        'x-ladon': signature['x-ladon'], 'x-argus': signature['x-argus'], 'x-tt-dt': '',
-        'x-tt-store-region': 'cn', 'x-tt-store-region-src': 'did',
-    };
-    if (body) Object.assign(headers, { 'Content-Type': 'application/json; charset=UTF-8',
-        'Content-Encoding': 'gzip', 'x-ss-stub': signature['x-ss-stub'] });
-    else headers['x-tt-request-tag'] = 't=0;n=0';
-    return { url, body, headers, method: videoId ? 'GET' : 'POST' };
 }
 
 function playbackModelRequest(identity, videoId, base, contentType = '1004', routeId = 'model_0') {
@@ -892,10 +862,6 @@ async function fetchAppPlayUrlFresh(vid, options) {
         mixed_video_id_map: { [contentType]: [vid] },
         dr_scene: 'player',
     });
-    const usbPayload = JSON.stringify({
-        biz_param: { detail_page_version: 0, device_level: 3, disable_digg_stat: false, need_all_video_definition: true, need_mp4_align: false, use_os_player: false, use_server_dns: false, video_platform: 1024 },
-        mixed_video_id_map: { '1004': [vid] },
-    });
     // Reusing one identity avoids turning a transient upstream refusal into an
     // identity-registration storm. Rotation is paced by fetchAppPlayUrl.
     const getIdentity = playbackDevice.getPlaybackDevice || playbackDevice.registerPlaybackDevice;
@@ -906,17 +872,12 @@ async function fetchAppPlayUrlFresh(vid, options) {
     const request = boundedSignal(options.signal, 12000);
     const { signal } = request;
     try {
-        const usbRoute = (id, videoId) => ({ id, create: async () => {
-            await prepareUsbSigner({ signal, deadline });
-            throwIfAborted(signal);
-            return signPlaybackRequest(usbPlaybackRequest(usbPayload, identity, videoId), identity, { signal, deadline });
-        } });
         const policyRevision = sourcePolicy.getPolicy().revision;
         if (policyRevision !== preferredPlaybackPolicyRevision) {
             preferredPlaybackRoute = '';
             preferredPlaybackPolicyRevision = policyRevision;
         }
-        let candidates = usbSignerEnabled() ? [usbRoute('usb_video_tab', vid), usbRoute('usb_player', '')] : sourcePolicy.applyRoutes([
+        let candidates = sourcePolicy.applyRoutes([
             { id: 'video_tab', order: 5, auth: 'player', create: () => videoTabRequest(identity, vid, 'video_tab', 'player') },
             { id: 'preload_current', order: 10, auth: 'v5', create: () => preloadRequest(identity, vid, contentType, 'preload_current') },
             { id: 'player_b', order: 30, auth: 'v5', create: () => playbackRequest(payload, identity, vid, 'player_b') },
@@ -948,8 +909,7 @@ async function fetchAppPlayUrlFresh(vid, options) {
         for (const routeCandidate of routes) {
             throwIfAborted(signal);
             for (let attempt = 0; attempt < 2; attempt++) {
-                // USB-signed routes create asynchronously; await keeps both kinds working.
-                const route = await routeCandidate.create(attempt);
+                const route = routeCandidate.create(attempt);
                 try {
                     response = await requestJson(route.url, { method: route.method, headers: route.headers, data: route.body }, deadline, signal);
                     lastError = undefined;

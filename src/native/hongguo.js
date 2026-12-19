@@ -1037,7 +1037,6 @@ function classifySourceFailure(source, error) {
   const message = String(error?.message || '');
   const code = String(error?.code || '');
   if (code === 'ERR_CANCELED') return { source, code, message: '已取消 App 片源请求' };
-  if (code === 'USB_SIGNER_UNAVAILABLE') return { source, code, message: 'USB 手机签名不可用，请连接已授权的手机并确认签名服务已安装；也可在设置中关闭 USB 手机签名' };
   if (code === 'PUBLIC_ACCESS_LIMITED' || code === 'public_fallback_unavailable'
       || code === 'protected_playback_unavailable') {
     return { source, code: 'PUBLIC_ACCESS_LIMITED', message: '官网公开片源不提供本集，需在官方 App 观看' };
