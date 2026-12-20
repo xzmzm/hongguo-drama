@@ -5,8 +5,34 @@ const { localMediaEnv } = require('./child-env');
 const { pickHardwareEncoder, hardwareEncoderArgs } = require('./hardware-encoder');
 
 const DOWNLOAD_CODEC_OPTIONS = ['h264', 'hevc', 'auto'];
+const MAX_CONCURRENT_TRANSCODES_MIN = 1;
+const MAX_CONCURRENT_TRANSCODES_MAX = 8;
+const DEFAULT_MAX_CONCURRENT_TRANSCODES = 1;
 const waiting = [];
-let transcoding = false;
+let activeTranscodes = 0;
+let maxConcurrentTranscodes = DEFAULT_MAX_CONCURRENT_TRANSCODES;
+
+function normalizeMaxConcurrentTranscodes(value = DEFAULT_MAX_CONCURRENT_TRANSCODES) {
+  const parsed = Number.parseInt(value, 10);
+  if (Number.isInteger(parsed) && parsed >= MAX_CONCURRENT_TRANSCODES_MIN && parsed <= MAX_CONCURRENT_TRANSCODES_MAX) {
+    return parsed;
+  }
+  return DEFAULT_MAX_CONCURRENT_TRANSCODES;
+}
+
+function getMaxConcurrentTranscodes() {
+  return maxConcurrentTranscodes;
+}
+
+function getActiveTranscodeCount() {
+  return activeTranscodes;
+}
+
+function setMaxConcurrentTranscodes(value) {
+  maxConcurrentTranscodes = normalizeMaxConcurrentTranscodes(value);
+  drain();
+  return maxConcurrentTranscodes;
+}
 
 const abortError = () => Object.assign(new Error('已取消下载编码统一转码'), { code: 'ERR_CANCELED' });
 
@@ -37,11 +63,18 @@ function downloadCodecLabel(targetCodec) {
 }
 
 function drain() {
-  if (transcoding || !waiting.length) return;
-  const next = waiting.shift();
-  transcoding = true;
-  next.cleanup();
-  next.resolve(() => { transcoding = false; drain(); });
+  while (activeTranscodes < maxConcurrentTranscodes && waiting.length) {
+    const next = waiting.shift();
+    activeTranscodes += 1;
+    next.cleanup();
+    let released = false;
+    next.resolve(() => {
+      if (released) return;
+      released = true;
+      activeTranscodes = Math.max(0, activeTranscodes - 1);
+      drain();
+    });
+  }
 }
 
 function acquire(signal, cancelToken) {
@@ -68,6 +101,65 @@ function acquire(signal, cancelToken) {
   });
 }
 
+const encoderListCache = new Map();
+const HEVC_ENCODER_ORDER_BY_PLATFORM = {
+  darwin: ['hevc_videotoolbox', 'libx265'],
+  win32: ['hevc_nvenc', 'hevc_amf', 'hevc_qsv', 'hevc_mf', 'libx265'],
+  linux: ['hevc_nvenc', 'hevc_vaapi', 'libx265'],
+};
+
+function listAvailableEncoders(executable, { signal, cancelToken, timeoutMs = 4000 } = {}) {
+  if (!executable) return Promise.resolve(new Set());
+  const cached = encoderListCache.get(executable);
+  if (cached) return Promise.resolve(cached);
+  if (signal?.aborted || cancelToken?.reason) return Promise.reject(abortError());
+  return new Promise((resolve, reject) => {
+    let child, timer, killTimer, finished = false, stdout = '';
+    const done = (ok) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      clearTimeout(killTimer);
+      signal?.removeEventListener('abort', onAbort);
+      cancelToken?.unsubscribe?.(onAbort);
+      if (signal?.aborted || cancelToken?.reason) return reject(abortError());
+      if (!ok) return resolve(null);
+      const set = new Set(
+        stdout.split(/\r?\n/).map(line => line.trim().split(/\s+/)[1]).filter(Boolean),
+      );
+      encoderListCache.set(executable, set);
+      resolve(set);
+    };
+    const onAbort = () => {
+      if (finished) return;
+      try { child?.kill('SIGTERM'); } catch {}
+      killTimer = setTimeout(() => { try { child?.kill('SIGKILL'); } catch {} done(false); }, 1000);
+      killTimer.unref?.();
+    };
+    try {
+      child = spawn(executable, ['-hide_banner', '-encoders'], {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        env: localMediaEnv(process.env, executable),
+      });
+    } catch {
+      done(false);
+      return;
+    }
+    child.stdout.on('data', chunk => { stdout = (stdout + chunk.toString()).slice(-131072); });
+    child.once('error', () => done(false));
+    child.once('close', code => done(code === 0));
+    timer = setTimeout(() => {
+      try { child.kill('SIGTERM'); } catch {}
+      done(false);
+    }, timeoutMs);
+    timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    cancelToken?.subscribe?.(onAbort);
+    if (signal?.aborted || cancelToken?.reason) onAbort();
+  });
+}
+
 function hevcEncoderArgs(encoder) {
   if (encoder === 'hevc_videotoolbox') {
     return ['-c:v', encoder, '-allow_sw', '0', '-realtime', '0', '-q:v', '65', '-tag:v', 'hvc1', '-pix_fmt', 'yuv420p', '-threads:v', '2'];
@@ -78,7 +170,27 @@ function hevcEncoderArgs(encoder) {
   if (encoder === 'hevc_amf') {
     return ['-c:v', encoder, '-quality', 'speed', '-rc', 'cqp', '-qp_i', '26', '-qp_p', '26', '-tag:v', 'hvc1', '-pix_fmt', 'yuv420p', '-threads:v', '2'];
   }
+  if (encoder === 'hevc_qsv') {
+    return ['-c:v', encoder, '-preset', 'veryfast', '-global_quality', '25', '-tag:v', 'hvc1', '-pix_fmt', 'yuv420p', '-threads:v', '2'];
+  }
+  if (encoder === 'hevc_mf') {
+    return ['-c:v', encoder, '-rate_control', 'quality', '-quality', '70', '-tag:v', 'hvc1', '-pix_fmt', 'yuv420p', '-threads:v', '2'];
+  }
   return ['-c:v', 'libx265', '-preset', 'fast', '-crf', '25', '-tag:v', 'hvc1', '-pix_fmt', 'yuv420p', '-threads:v', '2'];
+}
+
+function noHevcEncoderError() {
+  return Object.assign(
+    new Error('当前内置转码组件不含 HEVC（H.265）编码器，无法将非 HEVC 片源转为 HEVC；请在设置或下载管理中切换为「统一 H.264」或关闭「编码统一」'),
+    { code: 'DOWNLOAD_CODEC_UNSUPPORTED' },
+  );
+}
+
+async function hasHevcEncoder(executable, { signal, cancelToken, platform = process.platform } = {}) {
+  const available = await listAvailableEncoders(executable, { signal, cancelToken });
+  if (!available) return true; // probe failed; let transcode attempt decide
+  const order = HEVC_ENCODER_ORDER_BY_PLATFORM[platform] || ['libx265'];
+  return order.some(name => available.has(name));
 }
 
 function videoArgsForEncoder(encoder, targetCodec, fastConversion) {
@@ -90,22 +202,32 @@ function videoArgsForEncoder(encoder, targetCodec, fastConversion) {
   return ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', '-threads:v', '2', '-x264-params', 'lookahead_threads=1'];
 }
 
-async function resolveEncoders({ executable, input, targetCodec, fastConversion, signal, cancelToken }) {
+async function resolveEncoders({ executable, input, targetCodec, fastConversion, signal, cancelToken, platform = process.platform }) {
   if (targetCodec === 'h264') {
     const hardware = fastConversion
       ? await pickHardwareEncoder({ executable, inputArgs: ['-i', input], signal, cancelToken }).catch(() => null)
       : null;
     const hardwareEncoder = fastConversion
       ? hardware?.encoder
-      : (process.platform === 'darwin' && process.arch === 'arm64' ? 'h264_videotoolbox' : null);
+      : (platform === 'darwin' && process.arch === 'arm64' ? 'h264_videotoolbox' : null);
     return hardwareEncoder ? [hardwareEncoder, 'libx264'] : ['libx264'];
   }
+  const available = await listAvailableEncoders(executable, { signal, cancelToken });
+  const platformOrder = HEVC_ENCODER_ORDER_BY_PLATFORM[platform] || ['libx265'];
+  if (available) {
+    const supported = platformOrder.filter(name => available.has(name));
+    if (!supported.length) throw noHevcEncoderError();
+    if (!fastConversion && platform !== 'darwin' && supported.includes('libx265')) {
+      return ['libx265', ...supported.filter(name => name !== 'libx265')];
+    }
+    return supported;
+  }
   const candidates = [];
-  if (process.platform === 'darwin' && (fastConversion || process.arch === 'arm64')) {
+  if (platform === 'darwin' && (fastConversion || process.arch === 'arm64')) {
     candidates.push('hevc_videotoolbox');
-  } else if (fastConversion && process.platform === 'win32') {
+  } else if (fastConversion && platform === 'win32') {
     candidates.push('hevc_nvenc', 'hevc_amf');
-  } else if (fastConversion && process.platform === 'linux') {
+  } else if (fastConversion && platform === 'linux') {
     candidates.push('hevc_nvenc');
   }
   candidates.push('libx265');
@@ -132,7 +254,7 @@ async function transcodeDownloadCodec({
   if (!executable) throw Object.assign(new Error('视频转码工具不可用，请修复安装后重试'), { code: 'LOCAL_MEDIA_TOOL_ERROR' });
   if (!input || !output || input === output) throw new Error('下载编码统一转码参数无效');
 
-  if (transcoding || waiting.length) onPhase?.('queued');
+  if (activeTranscodes >= maxConcurrentTranscodes || waiting.length) onPhase?.('queued');
   const release = await acquire(signal, cancelToken);
   try {
     if (cancelled()) throw abortError();
@@ -147,7 +269,7 @@ async function transcodeDownloadCodec({
       if (cancelled()) throw abortError();
       const encoders = await resolveEncoders({ executable, input, targetCodec: target, fastConversion, signal, cancelToken });
       if (cancelled()) throw abortError();
-      const softwareFallback = target === 'hevc' ? 'libx265' : 'libx264';
+      const softwareFallback = encoders[encoders.length - 1];
       const decoderThreads = fastConversion ? 4 : 2;
 
       for (const encoder of encoders) {
@@ -252,9 +374,21 @@ async function transcodeDownloadCodec({
 
 module.exports = {
   DOWNLOAD_CODEC_OPTIONS,
+  MAX_CONCURRENT_TRANSCODES_MIN,
+  MAX_CONCURRENT_TRANSCODES_MAX,
+  DEFAULT_MAX_CONCURRENT_TRANSCODES,
   normalizeDownloadCodec,
+  normalizeMaxConcurrentTranscodes,
+  getMaxConcurrentTranscodes,
+  getActiveTranscodeCount,
+  setMaxConcurrentTranscodes,
   normalizeVideoCodecName,
   downloadCodecMatches,
   downloadCodecLabel,
+  listAvailableEncoders,
+  hasHevcEncoder,
+  resolveEncoders,
   transcodeDownloadCodec,
+  acquireTranscodeSlot: acquire,
+  _clearEncoderListCache: () => encoderListCache.clear(),
 };

@@ -279,6 +279,7 @@ const runningDownloads = new Set();
 const runningDownloadPaths = new Set();
 const downloadRuns = new Map();
 let MAX_CONCURRENT_DOWNLOADS = 3;
+let MAX_CONCURRENT_TRANSCODES = 1;
 
 // ===== 设置 =====
 function getDefaultSettings() {
@@ -287,6 +288,7 @@ function getDefaultSettings() {
     // 文件命名模板：可用变量 剧名(series_title) 集数(vid_index) 标题(ep_title)
     name_format: '剧名 集数',
     max_concurrent: 3,
+    max_concurrent_transcode: 1,
     ui_zoom: 1,
     download_quality: 'auto',
     download_codec: 'h264',
@@ -405,7 +407,16 @@ function getCurrentSettings() {
   // 保证并发数合法
   const mc = parseInt(merged.max_concurrent, 10);
   MAX_CONCURRENT_DOWNLOADS = Number.isInteger(mc) && mc >= 1 && mc <= 10 ? mc : 3;
-  return normalizeProxySettings({ ...merged, max_concurrent: MAX_CONCURRENT_DOWNLOADS });
+  const mct = parseInt(merged.max_concurrent_transcode, 10);
+  MAX_CONCURRENT_TRANSCODES = typeof downloadCodec !== 'undefined' && typeof downloadCodec.normalizeMaxConcurrentTranscodes === 'function'
+    ? downloadCodec.normalizeMaxConcurrentTranscodes(merged.max_concurrent_transcode)
+    : (Number.isInteger(mct) && mct >= 1 && mct <= 8 ? mct : 1);
+  if (typeof downloadCodec !== 'undefined') downloadCodec.setMaxConcurrentTranscodes?.(MAX_CONCURRENT_TRANSCODES);
+  return normalizeProxySettings({
+    ...merged,
+    max_concurrent: MAX_CONCURRENT_DOWNLOADS,
+    max_concurrent_transcode: MAX_CONCURRENT_TRANSCODES,
+  });
 }
 
 // 净化文件夹/文件名称（移除非法字符、结尾的点和空格、Windows 保留名）
@@ -1273,6 +1284,15 @@ async function executeHongguoDownload(task, { releaseNetworkSlot } = {}) {
         const decodedPath = temporary.output;
         try {
           if (playInfo.codec === 'bytevc2') {
+            if (targetCodec === 'hevc' && typeof downloadCodec.hasHevcEncoder === 'function') {
+              const hevcSupported = await downloadCodec.hasHevcEncoder(resolveFfmpeg('ffmpeg'), { cancelToken: source.token });
+              if (!hevcSupported) {
+                throw Object.assign(
+                  new Error('当前内置转码组件不含 HEVC（H.265）编码器，无法将 ByteVC2 片源转为 HEVC；请在设置或下载管理中切换为「统一 H.264」或关闭「编码统一」'),
+                  { code: 'DOWNLOAD_CODEC_UNSUPPORTED' },
+                );
+              }
+            }
             const notice = task.qualityNotice;
             let conversionMeta;
             const progress = (seconds, phase = 'transcoding', meta = conversionMeta) => {
@@ -5626,7 +5646,7 @@ ipcMain.handle('select-folder', async () => {
   return result.filePaths[0];
 });
 
-const SETTINGS_KEYS = ['root', 'name_format', 'max_concurrent', 'download_quality', 'download_codec', 'download_allow_lower_quality', 'download_metadata', 'export_text', 'auto_delete_watched', 'compat_mode', 'background_compat_transcode', 'lights_off_mode', 'pure_watch_mode', 'tray_enabled', 'mouse_passthrough_key', 'auto_next_season', 'taste_prefer_tags', 'taste_block_tags', 'disliked_series_ids', 'fast_conversion', 'cache_next_episode', 'playback_source_order', 'playback_disabled_sources', 'picture_in_picture_mode', 'stealth_wake_region', 'show_danmaku_controls', 'app_updates_enabled', 'watch_updates_enabled', 'watch_sequels_enabled', 'watch_notifications_enabled', 'search_app_enabled', 'fast_cdn_host', 'proxy_enabled', 'proxy_mode', 'proxy_host', 'proxy_port', 'proxy_username', 'proxy_password'];
+const SETTINGS_KEYS = ['root', 'name_format', 'max_concurrent', 'max_concurrent_transcode', 'download_quality', 'download_codec', 'download_allow_lower_quality', 'download_metadata', 'export_text', 'auto_delete_watched', 'compat_mode', 'background_compat_transcode', 'lights_off_mode', 'pure_watch_mode', 'tray_enabled', 'mouse_passthrough_key', 'auto_next_season', 'taste_prefer_tags', 'taste_block_tags', 'disliked_series_ids', 'fast_conversion', 'cache_next_episode', 'playback_source_order', 'playback_disabled_sources', 'picture_in_picture_mode', 'stealth_wake_region', 'show_danmaku_controls', 'app_updates_enabled', 'watch_updates_enabled', 'watch_sequels_enabled', 'watch_notifications_enabled', 'search_app_enabled', 'fast_cdn_host', 'proxy_enabled', 'proxy_mode', 'proxy_host', 'proxy_port', 'proxy_username', 'proxy_password'];
 
 function normalizeTextExportKinds(value) {
   return { danmaku: value?.danmaku === true, comments: value?.comments === true, reviews: value?.reviews === true };
@@ -5654,6 +5674,12 @@ function applyEditableSettings(current, incoming) {
   for (const key of SETTINGS_KEYS) {
     if (key === 'proxy_password') continue;
     if (Object.prototype.hasOwnProperty.call(source, key)) merged[key] = source[key];
+  }
+  if (Object.prototype.hasOwnProperty.call(source, 'max_concurrent_transcode')) {
+    const mct = parseInt(source.max_concurrent_transcode, 10);
+    merged.max_concurrent_transcode = typeof downloadCodec !== 'undefined' && typeof downloadCodec.normalizeMaxConcurrentTranscodes === 'function'
+      ? downloadCodec.normalizeMaxConcurrentTranscodes(source.max_concurrent_transcode)
+      : (Number.isInteger(mct) && mct >= 1 && mct <= 8 ? mct : 1);
   }
   if (Object.prototype.hasOwnProperty.call(source, 'mouse_passthrough_key')) {
     const { normalizePassthroughKey } = require('./src/native/desktop-ux');
@@ -6411,6 +6437,7 @@ ipcMain.handle('get-queue-status', async () => ({
   queued: downloadQueue.length,
   maxConcurrent: MAX_CONCURRENT_DOWNLOADS,
   postProcessing: activePostProcessing,
+  maxConcurrentTranscode: MAX_CONCURRENT_TRANSCODES,
   cooldownUntil: hongguoDownloadReadyAt > Date.now() ? hongguoDownloadReadyAt : 0,
 }));
 
@@ -6516,6 +6543,7 @@ const appUpdateIpc = registerAppUpdateIpc({
   getPortableConfig: () => portableConfig,
   proc: process,
   getMainWindow: () => mainWindow,
+  getDefaultSession: () => session.defaultSession,
   getCurrentSettings,
   getProxyStartupFallback: () => proxyStartupFallback,
   matchesProxyAuth, proxyManager, resolveProxyConfig, applyProxyToSession, sendToRenderer,
@@ -6596,9 +6624,12 @@ ipcMain.handle('rotate-device-fingerprint', async (event) => {
   }
   try {
     const playbackDevice = require('./src/native/playback-device');
+    const appSource = require('./src/native/app-source');
     const appRaceSource = require('./src/native/app-race-source');
     playbackDevice.resetPlaybackDevice({ rotateProfile: true });
+    appSource.resetPlaybackState?.();
     appRaceSource.reset?.();
+    hongguo.clearResponseCache?.();
     clearHongguoSourceBackoff();
     const profile = playbackDevice.getCurrentDeviceProfile();
     return {
