@@ -11,6 +11,9 @@
  */
 const { app, BrowserWindow, BaseWindow, View, WebContentsView, globalShortcut, ipcMain: rawIpcMain, dialog, shell, session, protocol, Menu, Notification, screen, safeStorage, Tray, nativeImage, powerSaveBlocker } = require('electron');
 const path = require('path');
+// 启动方的终端或父进程退出后，日志管道会断开，写日志报 EPIPE。
+// 日志写不出去无需处理，但不接住 error 事件会让主进程弹出未捕获异常。
+for (const stream of [process.stdout, process.stderr]) stream?.on?.('error', () => {});
 const IS_PREVIEW = require('./package.json').name === 'hongguo-experience-preview';
 if (IS_PREVIEW) {
   app.setName('红果短剧预览');
