@@ -21,7 +21,7 @@ import SeriesPicker from './SeriesPicker';
 import PlayerDialogs from './PlayerDialogs';
 import './Player.css';
 import { ONLINE_QUALITY_OPTIONS, DOWNLOAD_QUALITY_OPTIONS, normalizeOnlineQuality, normalizeSavedDownloadQuality, sourceQuality, onlineQualityLabel, downloadQualityLabel } from './qualityModel.mjs';
-import { Play, Film, Download, Check, RefreshCw, Layers, Trash2, ChevronDown, Zap } from './icons';
+import { Play, Pause, Film, Download, Check, RefreshCw, Layers, Trash2, ChevronDown, Zap, X, Folder } from './icons';
 import {
   localMediaKey,
   PREFETCH_RETRY_MS,
@@ -42,6 +42,7 @@ import {
   activeSoftwareStreamExtension,
   prefetchKey,
   compatPrefetchKey,
+  episodeGroups,
   LOCAL_SAVE_INTERVAL_MS,
   SEEK_SAVE_DEBOUNCE_MS,
   shouldPersistPlaybackPosition,
@@ -186,8 +187,15 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, onTitl
   const [playbackPreferences] = useState(readPlaybackPreferences);
   const [playbackRate, setPlaybackRate] = useState(playbackPreferences.rate);
   const [downloadQuality, setDownloadQuality] = useState('auto');
+  const [downloadDanmaku, setDownloadDanmaku] = useState(false);
+  const [exportTextPrefs, setExportTextPrefs] = useState({ danmaku: false, comments: false, reviews: false });
+  const [danmakuToggleSaving, setDanmakuToggleSaving] = useState(false);
+  const [danmakuExporting, setDanmakuExporting] = useState(false);
+  const [danmakuProgress, setDanmakuProgress] = useState(null);
+  const playerTextExportRef = useRef(null);
   const [followingDownload, setFollowingDownload] = useState(false);
   const followingDownloadRef = useRef(false);
+  const isHongguoSeries = /^\d{6,30}$/.test(String(activeSeriesId || ''));
   const [onlineQualityChoice, setOnlineQualityChoice] = useState(() => {
     try { return normalizeOnlineQuality(window.localStorage.getItem('hongguo:online-quality')); }
     catch { return 'auto'; }
@@ -483,12 +491,11 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, onTitl
     }
   }, [releaseCompatPrefetchRequest]);
 
-  const pruneCompatPrefetchAfter = useCallback((seriesId, vidIndex, quality, consumed = null, vid = '') => {
+  const pruneCompatPrefetchAfter = useCallback((seriesId, vidIndex, quality, consumed = null) => {
     const kept = [];
     for (const request of compatPrefetchRef.current) {
       if (request === consumed) continue;
       if (request.seriesId !== String(seriesId) || request.quality !== quality
-        || (vid && String(request.vid || '') !== String(vid))
         || Number(request.vidIndex) <= Number(vidIndex)) {
         if (!request.ready) releaseCompatPrefetchRequest(request);
       } else {
@@ -507,6 +514,7 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, onTitl
   }, []);
 
   const resetPlayback = useCallback((autoplay = true, preservePrefetch = false) => {
+    pendingGroupSeek.current = null;
     fallbackRef.current = null;
     completionHandledRef.current = '';
     grantedLocalRef.current = null;
@@ -839,6 +847,16 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, onTitl
       if (Object.hasOwn(s, 'show_danmaku_controls')) setShowDanmakuControls(s.show_danmaku_controls !== false);
       if (Object.hasOwn(s, 'pure_watch_mode')) setPureWatchMode(s.pure_watch_mode === true);
       if (Object.hasOwn(s, 'auto_next_season')) setAutoNextSeason(s.auto_next_season !== false);
+      if (Object.hasOwn(s, 'fast_conversion')) setFastConversion(!mobile && s.fast_conversion === true);
+      if (Object.hasOwn(s, 'export_text') && s.export_text && typeof s.export_text === 'object') {
+        const nextPrefs = {
+          danmaku: s.export_text.danmaku === true,
+          comments: s.export_text.comments === true,
+          reviews: s.export_text.reviews === true,
+        };
+        setExportTextPrefs(nextPrefs);
+        setDownloadDanmaku(nextPrefs.danmaku);
+      }
       if (Object.hasOwn(s, 'mouse_passthrough_key') && typeof s.mouse_passthrough_key === 'string') {
         setMousePassthroughKey(s.mouse_passthrough_key);
       }
@@ -870,6 +888,10 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, onTitl
     window.electronAPI.getSettings().then((settings) => {
       if (!cancelled) {
         setDownloadQuality(normalizeSavedDownloadQuality(settings?.download_quality));
+        const et = settings?.export_text && typeof settings.export_text === 'object' ? settings.export_text : {};
+        const nextPrefs = { danmaku: et.danmaku === true, comments: et.comments === true, reviews: et.reviews === true };
+        setExportTextPrefs(nextPrefs);
+        setDownloadDanmaku(nextPrefs.danmaku);
         setShowDanmakuControls(settings?.show_danmaku_controls !== false);
         setPureWatchMode(settings?.pure_watch_mode === true);
         setAutoDelete(settings?.auto_delete_watched === true);
@@ -1102,6 +1124,39 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, onTitl
   }, [playbackActive, activeSeriesId, waitingFor, loadDetail, currentPosition, isCurrentFallback, usableLocal, resumeLocal, localPlaybackError]);
 
   const episodes = detail ? detail.episodes : [];
+  const groupKey = 'hongguo:episode-group:' + activeSeriesId;
+  const [groupRevision, setGroupRevision] = useState(0);
+  const [groupProgress, setGroupProgress] = useState('');
+  const [groupEdit, setGroupEdit] = useState(null);
+  const pendingGroupSeek = useRef(null);
+  const watchedInGroup = useRef(new Map());
+  const groupSize = useMemo(() => {
+    if (immersive || mobile || !activeSeriesId) return 0;
+    try {
+      const n = Number(window.localStorage.getItem(groupKey));
+      return Number.isSafeInteger(n) && n >= 2 ? n : 0;
+    } catch { return 0; }
+  }, [groupKey, groupRevision, immersive, mobile, activeSeriesId]);
+  const draftSize = groupEdit?.key === groupKey ? groupEdit.value : String(groupSize || 10);
+  const validSize = /^\d+$/.test(draftSize) && Number.isSafeInteger(Number(draftSize)) && Number(draftSize) >= 2;
+  const grouping = useMemo(() => episodeGroups(episodes, groupSize, currentIndex), [episodes, groupSize, currentIndex]);
+  const group = grouping?.active;
+  const groupIdentity = JSON.stringify([activeSeriesId, groupSize, group?.number]);
+  useEffect(() => {
+    watchedInGroup.current.clear();
+  }, [activeSeriesId, groupSize, autoDelete]);
+  useEffect(() => { setGroupProgress(''); }, [activeSeriesId, groupSize, currentIndex, cacheNext, onlineQuality]);
+  const changeGrouping = size => {
+    try { window.localStorage.setItem(groupKey, String(size)); }
+    catch { showToast('分组设置保存失败'); return; }
+    clearTimeout(episodeClickTimer.current);
+    releasePrefetch();
+    releaseCompatPrefetch();
+    setGroupEdit(null);
+    setGroupRevision(v => v + 1);
+  };
+  const cacheWindow = grouping?.window || episodes;
+  const prefetchCount = grouping ? cacheWindow.length : PREFETCH_AHEAD;
   const current = useMemo(
     () => episodes.find((e) => e.vid_index === currentIndex) || null,
     [episodes, currentIndex]
@@ -1488,7 +1543,7 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, onTitl
         ? compatPrefetchRef.current.find(item => item.seriesId === String(activeSeriesId) && Number(item.vidIndex) === Number(vidIndex)
           && item.quality === compatQuality && item.ready && item.url && (!ep.vid || item.vid === ep.vid)) || null
         : null;
-      if (!force) pruneCompatPrefetchAfter(activeSeriesId, vidIndex, compatQuality, readyCompat, ep.vid);
+      if (!force) pruneCompatPrefetchAfter(activeSeriesId, vidIndex, compatQuality, readyCompat);
       if (readyCompat) {
         if (prefetched) releasePrefetchRequest(prefetched);
         resetPlayback(autoplay, true);
@@ -1631,7 +1686,7 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, onTitl
         : null;
       resetPlayback(autoplay, true);
       prunePrefetchAfter(activeSeriesId, vidIndex, onlineQuality);
-      pruneCompatPrefetchAfter(activeSeriesId, vidIndex, localCompatQuality, readyLocalCompat, ep.vid);
+      pruneCompatPrefetchAfter(activeSeriesId, vidIndex, localCompatQuality, readyLocalCompat);
       setCurrentIndex(vidIndex);
       setWaitingFor(null);
       pendingSeekRef.current = seekTo;
@@ -1732,12 +1787,29 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, onTitl
     [episodes]
   );
 
+  const nextSelection = grouping ? () => grouping.next : findNext;
+  const prevSelection = grouping ? () => grouping.previous : findPrev;
+  const nextForPlayback = useCallback(index => {
+    const next = findNext(index);
+    return autoNext || group?.playable.includes(next) ? next : null;
+  }, [findNext, autoNext, group]);
+  const seekInGroup = (ep, fraction) => {
+    if (!group?.playable.includes(ep)) return;
+    const video = videoRef.current;
+    const part = Math.max(0, Math.min(1, fraction));
+    if (ep.vid_index === currentIndex) {
+      if (Number.isFinite(video?.duration)) video.currentTime = Math.min(video.duration - 0.01, video.duration * part);
+      return;
+    }
+    goToEpisode(ep.vid_index, 0, !video?.paused);
+    pendingGroupSeek.current = { version: mediaVersion.current, index: ep.vid_index, part };
+  };
   const navigateEpisodeBy = useCallback(delta => {
-    const target = Number(delta) < 0 ? findPrev(currentIndex) : findNext(currentIndex);
+    const target = Number(delta) < 0 ? prevSelection(currentIndex) : nextSelection(currentIndex);
     if (!target) return false;
     goToEpisode(target.vid_index);
     return true;
-  }, [currentIndex, findNext, findPrev, goToEpisode]);
+  }, [currentIndex, nextSelection, prevSelection, goToEpisode]);
 
   useEffect(() => {
     if (!episodeNavigatorRef) return undefined;
@@ -1745,18 +1817,18 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, onTitl
     return () => { episodeNavigatorRef.current = null; };
   }, [episodeNavigatorRef, navigateEpisodeBy]);
 
-  // 只预取后续可在线播放、尚未锁定且没有本地文件的分集，最多两集。
-  const prefetchCandidates = useCallback((fromIndex, count = PREFETCH_AHEAD) => {
-    const start = episodes.findIndex((episode) => episode.vid_index === fromIndex);
+  // 分组只改变预取范围，仍按原集号校验、限流与释放。
+  const prefetchCandidates = useCallback((fromIndex, count = prefetchCount) => {
+    const start = cacheWindow.findIndex((episode) => episode.vid_index === fromIndex);
     if (start === -1) return [];
     const result = [];
-    for (let index = start + 1; index < episodes.length && result.length < count; index += 1) {
-      const episode = episodes[index];
+    for (let index = start + 1; index < cacheWindow.length && result.length < count; index += 1) {
+      const episode = cacheWindow[index];
       if (episode?.locked || String(episode?.vid || '') === '' || usableLocal(episode, String(activeSeriesId))) continue;
       result.push(episode);
     }
     return result;
-  }, [episodes, activeSeriesId, usableLocal]);
+  }, [cacheWindow, prefetchCount, activeSeriesId, usableLocal]);
 
   const scheduleCompatPrefetch = useCallback((episode, quality, filePath = null) => {
     if (mobile || !stateRef.current.bgCompatTranscode || stateRef.current.softwareDecode || !stateRef.current.cacheNext) return;
@@ -1833,11 +1905,43 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, onTitl
       else releasePrefetchRequest(request);
     }
     prefetchRef.current = kept;
-    for (const episode of targets) {
+    let slots = 2 - kept.filter(request => !request.ready).length;
+    const queuedBytes = kept.reduce((total, item) => total + (item.bytes || 0), 0);
+    let ordered = targets;
+    if (group) {
+      // Interleave local conversions and network requests in playback order.
+      ordered = cacheWindow.slice(cacheWindow.findIndex(ep => ep.vid_index === currentIndex) + 1).filter(ep => !ep.locked);
+      const upcoming = new Map(ordered.map(ep => [ep.vid_index, ep.vid]));
+      compatPrefetchRef.current = compatPrefetchRef.current.filter(task => {
+        if (upcoming.has(task.vidIndex) && upcoming.get(task.vidIndex) === task.vid) return true;
+        if (!task.ready) releaseCompatPrefetchRequest(task);
+        return false;
+      });
+      const converting = compatPrefetchRef.current.filter(task => !task.ready).length;
+      slots -= converting;
+      const cached = kept.filter(item => item.ready).length;
+      const detail = [targets.length ? `在线预取 ${cached}/${targets.length} 集` : '',
+        converting ? `后台转码中 ${converting} 集` : '', queuedBytes >= 2 * 1024 ** 3 ? '已达预取容量，随播放继续' : ''];
+      setGroupProgress(detail.filter(Boolean).join(' · '));
+    }
+    const existing = new Set(kept.map(request => prefetchKey(request.seriesId, request.vid, request.quality)));
+    for (const episode of ordered) {
+      if (group && slots <= 0) break;
+      if (group && usableLocal(episode, String(activeSeriesId))) {
+        if (bgCompatTranscode && !softwareDecode) {
+          const before = compatPrefetchRef.current.length;
+          scheduleCompatPrefetch(episode, sourceQuality(onlineQuality), episode.savePath || null);
+          if (compatPrefetchRef.current.length > before) slots--;
+        }
+        continue;
+      }
+      if (group && (!episode.vid || queuedBytes >= 2 * 1024 ** 3)) continue;
       const key = prefetchKey(activeSeriesId, episode.vid, onlineQuality);
-      if (kept.some(request => prefetchKey(request.seriesId, request.vid, request.quality) === key)) continue;
+      if (existing.has(key)) continue;
       const failedAt = prefetchFailureRef.current.get(key);
       if (failedAt && Date.now() - failedAt < PREFETCH_RETRY_MS) continue;
+      slots--;
+      existing.add(key);
       const request = { requestId: crypto.randomUUID(), vid: episode.vid, seriesId: activeSeriesId,
         vidIndex: episode.vid_index, contentType: episode.content_type || '', quality: onlineQuality, ready: false };
       prefetchRef.current = [...prefetchRef.current, request];
@@ -1864,6 +1968,7 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, onTitl
               vidIndex: request.vidIndex, contentType: request.contentType || '',
               quality: qualities[index], allowLowerQuality: onlineQuality === 'auto',
               preferH264: onlineQuality === 'compat',
+              ...(group ? { groupPrefetch: true } : {}),
               prefetch: onlineRequestRef.current !== request,
             });
           } catch (error) { result = { success: false, error: error?.message || String(error), code: error?.code }; }
@@ -1875,6 +1980,7 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, onTitl
         return result;
       })().then(result => {
           request.ready = result?.success === true;
+          request.bytes = Number(result?.size) || 0;
           if (prefetchRef.current.includes(request)) {
             if (result?.success) {
               prefetchFailureRef.current.delete(key);
@@ -1907,13 +2013,13 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, onTitl
         });
     }
     // 开启「缓存时后台预转码」时，若后续 2 集已有本地文件，也提前在后台转为兼容格式。
-    if (!mobile && bgCompatTranscode && !softwareDecode) {
-      const start = episodes.findIndex(episode => episode.vid_index === currentIndex);
+    if (!group && !mobile && bgCompatTranscode && !softwareDecode) {
+      const start = cacheWindow.findIndex(episode => episode.vid_index === currentIndex);
       if (start !== -1) {
         let localScheduled = 0;
         const localQuality = sourceQuality(onlineQuality);
-        for (let index = start + 1; index < episodes.length && localScheduled < PREFETCH_AHEAD; index += 1) {
-          const ep = episodes[index];
+        for (let index = start + 1; index < cacheWindow.length && localScheduled < prefetchCount; index += 1) {
+          const ep = cacheWindow[index];
           if (!ep || ep.locked) continue;
           if (usableLocal(ep, String(activeSeriesId))) {
             scheduleCompatPrefetch(ep, localQuality, ep.savePath || null);
@@ -1930,24 +2036,37 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, onTitl
     if (completionHandledRef.current === endedIdentity) return;
     completionHandledRef.current = endedIdentity;
     const { currentIndex: ci, autoNext: an, activeSeriesId: sid } = stateRef.current;
-    const next = an ? findNext(ci) : null;
+    const next = nextForPlayback(ci);
+    const groupEnded = !group || !group.playable.includes(next);
+    let completed = [ci];
+    if (group && autoDelete && sid) {
+      const seen = watchedInGroup.current.get(groupIdentity) || new Map();
+      const member = group.playable.find(ep => ep.vid_index === ci);
+      if (member) seen.set(ci, member.vid);
+      watchedInGroup.current.set(groupIdentity, seen);
+      if (groupEnded) {
+        completed = group.playable.filter(ep => seen.has(ep.vid_index) && seen.get(ep.vid_index) === ep.vid).map(ep => ep.vid_index);
+        watchedInGroup.current.delete(groupIdentity);
+      }
+    }
+    const shouldClean = autoDelete && sid && groupEnded;
     if (next) automaticTransitionRef.current = true;
     persistPosition(true, true);
-    const released = autoDelete && sid ? releaseOnline() : null;
-    if (autoDelete && sid) {
+    const released = shouldClean ? releaseOnline() : null;
+    if (shouldClean) {
       if (next) holdVideoFrame();
       loadedMediaRef.current = null;
       videoRef.current?.pause();
       videoRef.current?.removeAttribute('src');
       videoRef.current?.load();
       lastVideoSrcRef.current = '';
-      setCompatMap(previous => { const result = { ...previous }; delete result[ci]; return result; });
+      setCompatMap(previous => { const result = { ...previous }; for (const index of completed) delete result[index]; return result; });
     }
     if (next) {
       goToEpisode(next.vid_index, 0, true, true);
       setAutoAdvancing(true);
     } else {
-      if (autoDelete && sid) {
+      if (shouldClean) {
         resetPlayback(false);
         setPlaybackRequested(false);
         pendingSeekRef.current = 0;
@@ -1964,21 +2083,31 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, onTitl
         }
       }
     }
-    if (autoDelete && sid) {
+    if (shouldClean) {
+      const cleanupVersion = mediaVersion.current;
       await released;
-      window.electronAPI.cleanupWatchedEpisode(sid, ci).then(async result => {
-        if (!mountedRef.current) return;
-        if (!result?.success) throw new Error(result?.error || '清理失败，请在剧库中重试');
-        if (result.count > 0) showToast(`第 ${ci} 集已看完，清理文件和缓存（释放 ${fmtSize(result.freed)}）`);
-        refreshCacheInfo();
-        if (stateRef.current.activeSeriesId === sid) loadDetail(sid);
-        const cache = await window.electronAPI.compatCacheStatus();
+      let freed = 0, count = 0, failure = '';
+      for (const index of completed) {
+        if (group && (!mountedRef.current || stateRef.current.activeSeriesId !== sid ||
+          (stateRef.current.currentIndex === index && mediaVersion.current !== cleanupVersion))) break;
+        try {
+          const result = await window.electronAPI.cleanupWatchedEpisode(sid, index);
+          if (!result?.success) throw new Error(result?.error || '清理失败，请在剧库中重试');
+          count += result.count || 0;
+          freed += result.freed || 0;
+        } catch (error) { failure ||= `第 ${index} 集自动清理失败：${error.message}`; }
+      }
+      if (!mountedRef.current) return;
+      if (failure) showToast(failure);
+      else if (count) showToast(group ? `第 ${group.number} 大集已看部分已清理（释放 ${fmtSize(freed)}）`
+        : `第 ${ci} 集已看完，清理文件和缓存（释放 ${fmtSize(freed)}）`);
+      refreshCacheInfo();
+      if (stateRef.current.activeSeriesId === sid) loadDetail(sid);
+      window.electronAPI.compatCacheStatus().then(cache => {
         if (mountedRef.current && cache?.success) setCompatCache({ files: cache.files, bytes: cache.bytes });
-      }).catch(error => {
-        if (mountedRef.current) showToast(`第 ${ci} 集自动清理失败：${error.message}`);
-      });
+      }).catch(() => {});
     }
-  }, [findNext, goToEpisode, showToast, autoDelete, episodes, refreshCacheInfo, loadDetail, persistPosition, holdVideoFrame, resetPlayback, releaseOnline]);
+  }, [nextForPlayback, group, groupIdentity, goToEpisode, showToast, autoDelete, episodes, refreshCacheInfo, loadDetail, persistPosition, holdVideoFrame, resetPlayback, releaseOnline]);
 
   // 离开页面、隐藏窗口、暂停和关闭窗口强制保存最后一秒。
   useEffect(() => {
@@ -2069,12 +2198,16 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, onTitl
     const targetRate = isHoldSpeedEngaged() ? 2 : playbackRateRef.current;
     v.defaultPlaybackRate = targetRate;
     v.playbackRate = targetRate;
-    const requestedSeek = Math.max(0, Number(pendingSeekRef.current) || 0);
-    const seekTo = seriesIntroSeekTime(requestedSeek, v.duration, skip.intro);
-    if (seekTo > 0 && (!Number.isFinite(v.duration) || seekTo < v.duration - 3)) {
+    const jump = pendingGroupSeek.current;
+    const groupedJump = jump?.version === playbackVersion && jump.index === currentIndex && Number.isFinite(v.duration) && v.duration > 0;
+    if (groupedJump) pendingGroupSeek.current = null;
+    const requestedSeek = groupedJump ? Math.max(0, Math.min(v.duration - 0.1, jump.part * v.duration))
+      : Math.max(0, Number(pendingSeekRef.current) || 0);
+    const seekTo = groupedJump && requestedSeek ? requestedSeek : seriesIntroSeekTime(requestedSeek, v.duration, skip.intro);
+    if (seekTo > 0 && (groupedJump || !Number.isFinite(v.duration) || seekTo < v.duration - 3)) {
       v.currentTime = seekTo;
       if (seekTo > requestedSeek) showToast(t('已跳过片头 {0} 秒', [Math.round(seekTo)]));
-      else showToast(`从 ${Math.floor(seekTo / 60)}:${String(Math.floor(seekTo % 60)).padStart(2, '0')} 继续播放`);
+      else if (!groupedJump) showToast(`从 ${Math.floor(seekTo / 60)}:${String(Math.floor(seekTo % 60)).padStart(2, '0')} 继续播放`);
     }
     pendingSeekRef.current = 0;
     if (compatMap[currentIndex]) releaseOnline();
@@ -2130,8 +2263,8 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, onTitl
   }, [videoSrc, activeSeriesId]);
 
   keyboardActionsRef.current = {
-    findNext,
-    findPrev,
+    findNext: nextSelection,
+    findPrev: prevSelection,
     goToEpisode,
     changePlaybackRate,
     showToast,
@@ -2399,32 +2532,282 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, onTitl
     } catch (e) { showToast('清理播放缓存失败: ' + e.message); }
   };
 
+  useEffect(() => {
+    playerTextExportRef.current = null;
+    setDanmakuExporting(false);
+    setDanmakuProgress(null);
+  }, [activeSeriesId]);
+
+  useEffect(() => {
+    const offProgress = window.electronAPI?.onTextExportProgress?.((data) => {
+      const request = playerTextExportRef.current;
+      if (!data || !request || request.done || data.requestId !== request.requestId) return;
+      const done = Number(data.done) || 0;
+      const total = Number(data.total) || request.total || 0;
+      const percent = Number.isFinite(data.percent) ? Math.max(0, Math.min(100, Math.round(data.percent))) : (total > 0 ? Math.round((done / total) * 100) : 0);
+      if (data.directory) request.directory = data.directory;
+      setDanmakuProgress({
+        requestId: request.requestId,
+        status: data.paused ? 'paused' : 'running',
+        label: request.label || '弹幕',
+        done,
+        total,
+        percent,
+        vidIndex: data.vidIndex || null,
+        items: Number(data.items) || 0,
+        directory: data.directory || request.directory || '',
+      });
+    });
+    const offDone = window.electronAPI?.onTextExportDone?.((data) => {
+      const request = playerTextExportRef.current;
+      if (!data || !request || request.done || data.requestId !== request.requestId) return;
+      request.done = true;
+      setDanmakuExporting(false);
+      const directory = data.directory || request.directory || '';
+      if (data.failed) {
+        const msg = `弹幕下载失败：${data.error || '未知错误'}`;
+        setDanmakuProgress({
+          requestId: request.requestId,
+          status: 'error',
+          label: request.label || '弹幕',
+          done: 0,
+          total: request.total || 0,
+          percent: 0,
+          directory,
+          message: msg,
+        });
+        showToast(msg);
+        return;
+      }
+      const dm = data.danmaku;
+      if (data.cancelled) {
+        const savedCount = (dm?.ok || 0) + (dm?.skipped || 0);
+        const msg = savedCount > 0 ? `已取消弹幕下载（已保留 ${savedCount} 份）` : '已取消弹幕下载';
+        setDanmakuProgress({
+          requestId: request.requestId,
+          status: 'cancelled',
+          label: request.label || '弹幕',
+          done: savedCount,
+          total: request.total || savedCount,
+          percent: request.total > 0 ? Math.min(100, Math.round((savedCount / request.total) * 100)) : 0,
+          items: Number(dm?.items) || 0,
+          directory,
+          message: msg,
+        });
+        showToast(msg);
+        return;
+      }
+      if (!dm) {
+        setDanmakuProgress({ requestId: request.requestId, status: 'done', label: request.label || '弹幕', done: request.total || 1, total: request.total || 1, percent: 100, directory, message: '弹幕导出完成' });
+        showToast('弹幕导出完成');
+        return;
+      }
+      const parts = [];
+      if (dm.ok) parts.push(`成功 ${dm.ok} 份`);
+      if (dm.skipped) parts.push(`已跳过 ${dm.skipped} 份`);
+      if (dm.fail) parts.push(`失败 ${dm.fail} 份`);
+      const countText = Number.isFinite(dm.items) ? `，共 ${dm.items} 条` : '';
+      const msg = `弹幕导出完成：${parts.join('、') || '无新增'}${countText}`;
+      setDanmakuProgress({
+        requestId: request.requestId,
+        status: dm.fail && !dm.ok && !dm.skipped ? 'error' : 'done',
+        label: request.label || '弹幕',
+        done: request.total || (dm.ok + dm.skipped + dm.fail),
+        total: request.total || (dm.ok + dm.skipped + dm.fail),
+        percent: 100,
+        items: Number(dm.items) || 0,
+        directory,
+        message: msg,
+      });
+      showToast(msg);
+    });
+    return () => {
+      if (typeof offProgress === 'function') offProgress();
+      if (typeof offDone === 'function') offDone();
+    };
+  }, []);
+
+  const togglePauseDanmakuExport = async () => {
+    const req = playerTextExportRef.current;
+    if (!req || req.done) return;
+    const isPaused = danmakuProgress?.status === 'paused';
+    const fn = isPaused ? window.electronAPI?.resumeTextExport : window.electronAPI?.pauseTextExport;
+    if (typeof fn !== 'function') return;
+    try {
+      const res = await fn(req.requestId);
+      if (res?.success) {
+        setDanmakuProgress(prev => (prev ? { ...prev, status: isPaused ? 'running' : 'paused' } : prev));
+      } else if (res?.error) {
+        showToast(res.error);
+      }
+    } catch (error) {
+      showToast(error?.message || '操作失败');
+    }
+  };
+
+  const cancelDanmakuExport = async () => {
+    const req = playerTextExportRef.current;
+    if (!req || req.done || typeof window.electronAPI?.cancelTextExport !== 'function') return;
+    try {
+      await window.electronAPI.cancelTextExport(req.requestId);
+    } catch (error) {
+      showToast(error?.message || '取消失败');
+    }
+  };
+
+  const openDanmakuExportFolder = async (dirPath) => {
+    if (!dirPath) return;
+    try {
+      const opener = window.electronAPI?.openExportFolder || window.electronAPI?.showInFolder;
+      if (typeof opener !== 'function') return;
+      const res = await opener(dirPath);
+      if (res && res.success === false) showToast(res.error || '无法打开文件夹');
+    } catch (error) {
+      showToast(error?.message || '无法打开文件夹');
+    }
+  };
+
+  const createExportRequestId = () => (
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `dm-${Date.now()}-${Math.random().toString(16).slice(2)}`
+  );
+
+  const toggleDownloadDanmaku = async (checked) => {
+    if (danmakuToggleSaving || !window.electronAPI?.saveSettings) return;
+    const previous = downloadDanmaku;
+    const nextPrefs = { ...exportTextPrefs, danmaku: checked };
+    setDownloadDanmaku(checked);
+    setExportTextPrefs(nextPrefs);
+    setDanmakuToggleSaving(true);
+    try {
+      const res = await window.electronAPI.saveSettings({ export_text: nextPrefs });
+      if (!res?.success) throw new Error(res?.error || '弹幕下载设置保存失败');
+      window.dispatchEvent(new CustomEvent('hongguo-playback-settings', { detail: { export_text: nextPrefs } }));
+      showToast(checked ? '已开启：播放页下载视频时同步下载弹幕' : '已关闭：播放页仅下载视频');
+    } catch (error) {
+      setDownloadDanmaku(previous);
+      setExportTextPrefs(prev => ({ ...prev, danmaku: previous }));
+      showToast(error?.message || '弹幕下载设置保存失败');
+    } finally {
+      setDanmakuToggleSaving(false);
+    }
+  };
+
+  const downloadDanmakuOnly = async (vidIndexes, label) => {
+    if (!isHongguoSeries || danmakuExporting || typeof window.electronAPI?.exportDanmakuOnly !== 'function') return;
+    const targets = Array.isArray(vidIndexes) && vidIndexes.length > 0
+      ? vidIndexes
+      : episodes.filter(ep => !ep.locked).map(ep => ep.vid_index);
+    if (!targets.length) {
+      showToast('没有可下载弹幕的分集');
+      return;
+    }
+    const requestId = createExportRequestId();
+    const displayLabel = label || `${targets.length} 集`;
+    playerTextExportRef.current = { requestId, done: false, label: displayLabel, total: targets.length };
+    setDanmakuExporting(true);
+    setDanmakuProgress({ requestId, status: 'running', label: displayLabel, done: 0, total: targets.length, percent: 0, vidIndex: null, items: 0, directory: '' });
+    try {
+      const res = await window.electronAPI.exportDanmakuOnly({
+        seriesId: activeSeriesId,
+        seriesTitle: detail?.series_title || '',
+        vidIndexes: targets,
+        requestId,
+      });
+      if (res?.success) {
+        showToast(`正在后台下载${displayLabel}弹幕…`);
+      } else {
+        if (playerTextExportRef.current?.requestId === requestId) {
+          playerTextExportRef.current = null;
+          setDanmakuProgress(null);
+        }
+        setDanmakuExporting(false);
+        showToast(res?.error || '弹幕下载提交失败');
+      }
+    } catch (error) {
+      if (playerTextExportRef.current?.requestId === requestId) {
+        playerTextExportRef.current = null;
+        setDanmakuProgress(null);
+      }
+      setDanmakuExporting(false);
+      showToast(error?.message || '弹幕下载提交失败');
+    }
+  };
+
   const downloadEpisode = async (vidIndex) => {
     if (qualityLoading || !episodes.some((ep) => ep.vid_index === vidIndex && !ep.locked)) return;
     const selection = selectionVersion.current;
     const media = mediaVersion.current;
     const navigation = navigationVersion.current;
+    const wantDanmaku = isHongguoSeries && downloadDanmaku;
+    const requestId = wantDanmaku ? createExportRequestId() : undefined;
     try {
-      const res = await window.electronAPI.downloadSingleEpisode(activeSeriesId, vidIndex, downloadQuality);
+      if (wantDanmaku) {
+        const displayLabel = `第 ${vidIndex} 集`;
+        playerTextExportRef.current = { requestId, done: false, label: displayLabel, total: 1 };
+        setDanmakuExporting(false);
+        setDanmakuProgress({ requestId, status: 'running', label: displayLabel, done: 0, total: 1, percent: 0, vidIndex, items: 0 });
+      }
+      const res = wantDanmaku
+        ? await window.electronAPI.downloadSingleEpisode(activeSeriesId, vidIndex, downloadQuality, { export: { danmaku: true }, requestId })
+        : await window.electronAPI.downloadSingleEpisode(activeSeriesId, vidIndex, downloadQuality);
       if (res && res.success) {
-        showToast(res.count > 0 ? `第 ${vidIndex} 集已加入下载队列` : `第 ${vidIndex} 集已在队列中`);
+        const suffix = res.exportRequested ? '（同步下载弹幕）' : '';
+        if (wantDanmaku && !res.exportRequested && playerTextExportRef.current?.requestId === requestId) {
+          playerTextExportRef.current = null;
+          setDanmakuProgress(null);
+        }
+        showToast(res.count > 0 ? `第 ${vidIndex} 集已加入下载队列${suffix}` : `第 ${vidIndex} 集已在队列中${suffix}`);
         if (activeRef.current && navigation === navigationVersion.current && selection === selectionVersion.current && media === mediaVersion.current
           && String(activeSeriesId) === selectedSeriesRef.current && stateRef.current.currentIndex === vidIndex) setWaitingFor(vidIndex);
       } else {
+        if (wantDanmaku && playerTextExportRef.current?.requestId === requestId) {
+          playerTextExportRef.current = null;
+          setDanmakuProgress(null);
+        }
         showToast((res && res.error) || '加入下载失败');
       }
-    } catch (error) { showToast(error.message || '加入下载失败，请重试'); }
+    } catch (error) {
+      if (wantDanmaku && playerTextExportRef.current?.requestId === requestId) {
+        playerTextExportRef.current = null;
+        setDanmakuProgress(null);
+      }
+      showToast(error.message || '加入下载失败，请重试');
+    }
   };
 
   const downloadFollowing = async () => {
     if (qualityLoading || !current || followingDownloadRef.current) return;
     followingDownloadRef.current = true;
     setFollowingDownload(true);
+    const wantDanmaku = isHongguoSeries && downloadDanmaku;
+    const requestId = wantDanmaku ? createExportRequestId() : undefined;
     try {
-      const result = await window.electronAPI.downloadFollowingEpisodes(activeSeriesId, current.vid_index, downloadQuality);
-      showToast(result?.success ? result.count > 0 ? `已将 ${result.count} 集加入下载队列` : '本集及后续可下载集数已完成或已在队列中'
+      if (wantDanmaku) {
+        const totalFollowing = episodes.filter(ep => ep.vid_index >= current.vid_index && !ep.locked).length;
+        const displayLabel = `第 ${current.vid_index} 集起`;
+        playerTextExportRef.current = { requestId, done: false, label: displayLabel, total: totalFollowing };
+        setDanmakuExporting(false);
+        setDanmakuProgress({ requestId, status: 'running', label: displayLabel, done: 0, total: totalFollowing, percent: 0, vidIndex: null, items: 0 });
+      }
+      const result = wantDanmaku
+        ? await window.electronAPI.downloadFollowingEpisodes(activeSeriesId, current.vid_index, downloadQuality, { export: { danmaku: true }, requestId })
+        : await window.electronAPI.downloadFollowingEpisodes(activeSeriesId, current.vid_index, downloadQuality);
+      const suffix = result?.exportRequested ? '（同步下载弹幕）' : '';
+      showToast(result?.success ? result.count > 0 ? `已将 ${result.count} 集加入下载队列${suffix}` : (result.exportRequested ? '视频已齐备，正在后台补齐弹幕…' : '本集及后续可下载集数已完成或已在队列中')
         : result?.error || '提交后续剧集失败');
-    } catch (error) { showToast(error.message || '提交后续剧集失败'); }
+      if ((!result?.success || !result?.exportRequested) && wantDanmaku && playerTextExportRef.current?.requestId === requestId) {
+        playerTextExportRef.current = null;
+        setDanmakuProgress(null);
+      }
+    } catch (error) {
+      if (wantDanmaku && playerTextExportRef.current?.requestId === requestId) {
+        playerTextExportRef.current = null;
+        setDanmakuProgress(null);
+      }
+      showToast(error.message || '提交后续剧集失败');
+    }
     finally { followingDownloadRef.current = false; setFollowingDownload(false); }
   };
 
@@ -2441,16 +2824,44 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, onTitl
     try {
       let ok = 0;
       let firstError = '';
+      const submittedIndexes = [];
       for (const ep of missing) {
         if (!mountedRef.current || stateRef.current.activeSeriesId !== targetSeriesId) break;
         try {
           const r = await window.electronAPI.downloadSingleEpisode(targetSeriesId, ep.vid_index, downloadQuality);
-          if (r?.success) ok++;
+          if (r?.success) { ok++; submittedIndexes.push(ep.vid_index); }
           else if (!firstError) firstError = r?.error || '加入下载失败';
         } catch (error) { if (!firstError) firstError = error.message || '加入下载失败'; }
       }
+      let danmakuSubmitted = false;
+      if (mountedRef.current && isHongguoSeries && downloadDanmaku && submittedIndexes.length > 0 && typeof window.electronAPI?.exportDanmakuOnly === 'function') {
+        const requestId = createExportRequestId();
+        const displayLabel = `${submittedIndexes.length} 集`;
+        playerTextExportRef.current = { requestId, done: false, label: displayLabel, total: submittedIndexes.length };
+        setDanmakuExporting(false);
+        setDanmakuProgress({ requestId, status: 'running', label: displayLabel, done: 0, total: submittedIndexes.length, percent: 0, vidIndex: null, items: 0 });
+        try {
+          const dmRes = await window.electronAPI.exportDanmakuOnly({
+            seriesId: targetSeriesId,
+            seriesTitle: detail?.series_title || '',
+            vidIndexes: submittedIndexes,
+            requestId,
+          });
+          danmakuSubmitted = Boolean(dmRes?.success);
+          if (!danmakuSubmitted && playerTextExportRef.current?.requestId === requestId) {
+            playerTextExportRef.current = null;
+            setDanmakuProgress(null);
+          }
+        } catch (_) {
+          if (playerTextExportRef.current?.requestId === requestId) {
+            playerTextExportRef.current = null;
+            setDanmakuProgress(null);
+          }
+        }
+      }
       if (mountedRef.current) {
-        showToast(firstError ? `${ok} 集提交成功，${missing.length - ok} 集失败：${firstError}` : `已把 ${ok} 集加入下载队列`);
+        const suffix = danmakuSubmitted ? '（同步下载弹幕）' : '';
+        showToast(firstError ? `${ok} 集提交成功，${missing.length - ok} 集失败：${firstError}` : `已把 ${ok} 集加入下载队列${suffix}`);
       }
     } finally {
       downloadingMissingRef.current = false;
@@ -2721,6 +3132,22 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, onTitl
         </div>
       )}
       {!mobile && <div className="player-online-quality-row" hidden={actionsHidden}>
+          {!immersive && <div className="episode-group-tools">
+            <button className={`btn btn-outline ${groupSize ? 'btn-autonext-on' : ''}`} aria-pressed={!!groupSize}
+              disabled={!groupSize && !validSize} title="每部剧单独设置。组内连续播放，进度条按可播放的原集等分"
+              onClick={() => changeGrouping(groupSize ? 0 : Number(draftSize))}>多集合一 {groupSize ? '开' : '关'}</button>
+            <label>每 <input className="input-field" type="number" min="2" step="1" aria-label="每个大集的原集数"
+              aria-invalid={!validSize} value={draftSize} onChange={event => setGroupEdit({ key: groupKey, value: event.target.value })}
+              onKeyDown={event => { if (event.key === 'Enter' && validSize) changeGrouping(Number(draftSize)); }} /> 集</label>
+            {!validSize ? <span role="alert">请填 2 以上的整数</span> : !!groupSize && Number(draftSize) !== groupSize &&
+              <button className="btn btn-outline" onClick={() => changeGrouping(Number(draftSize))}>应用</button>}
+            {group && <select className="input-field" aria-label="切换大集" value={group.number}
+              onChange={event => goToEpisode(grouping.groups[Number(event.target.value) - 1].playable[0].vid_index, 0)}>
+              {grouping.groups.map(item => <option key={item.number} value={item.number} disabled={!item.playable.length}>
+                第 {item.number} 大集 · {item.range} 集
+              </option>)}
+            </select>}
+          </div>}
           <label className="player-download-quality">
             <span>{t("在线播放清晰度")}</span>
             <select className="input-field" aria-label={t("在线播放清晰度")} value={onlineQuality}
@@ -2740,7 +3167,7 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, onTitl
               {!mobile && <option value="hardware">{t("高性能显卡快速解码（老电脑请勿使用）")}</option>}
             </select>
           </label>
-          {!mobile && <p id="player-decoder-help" className="player-download-quality-hint">{t("优先使用显卡加速格式转换，ByteVC2仍由CPU解码；不支持时提示并回退。")}</p>}
+          {!mobile && <p id="player-decoder-help" className="player-download-quality-hint">{group && cacheNext && groupProgress && <strong>{groupProgress}　</strong>}{t("优先使用显卡加速格式转换，ByteVC2仍由CPU解码；不支持时提示并回退。")}</p>}
       </div>}
 
       <div className="player-header" hidden={actionsHidden}>
@@ -2758,16 +3185,16 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, onTitl
             disabled={qualityLoading || playbackSettingSaving}
             onClick={() => savePlaybackSetting('cache_next_episode', !cacheNext, setCacheNext)}
             style={{ whiteSpace: 'nowrap' }}
-            title={t("开始播放后最多预缓存后续两集，减少连续切集等待；会使用网络流量")}>
-            <Download size={15} />{t("缓存后续 2 集 ")}{t(cacheNext ? '开' : '关')}
+            title={group ? "优先预取本组剩余内容，再预取后两个大集。最多同时预取两集，会使用网络和磁盘空间" : t("开始播放后最多预缓存后续两集，减少连续切集等待；会使用网络流量")}>
+            <Download size={15} />{group ? '缓存后续 2 大集 ' : t("缓存后续 2 集 ")}{t(cacheNext ? '开' : '关')}
           </button>}
           {!mobile && <button
             aria-pressed={autoNext}
             className={`btn btn-outline ${autoNext ? 'btn-autonext-on' : ''}`}
             onClick={() => setAutoNext(!autoNext)}
-            title={t(`播完自动播放下一集（${formatShortcut(shortcuts.autoNext, t)}）`)}
+            title={group ? "组内连续播放，开启后自动进入下一大集" : t(`播完自动播放下一集（${formatShortcut(shortcuts.autoNext, t)}）`)}
           >
-            <Layers size={15} />{t("连播 ")}{t(autoNext ? '开' : '关')}
+            <Layers size={15} />{group ? '跨组连播 ' : t("连播 ")}{t(autoNext ? '开' : '关')}
           </button>}
           {!mobile && <button aria-pressed={autoCompat} className={`btn btn-outline ${autoCompat ? 'btn-autonext-on' : ''}`}
             disabled={qualityLoading || playbackSettingSaving}
@@ -2778,19 +3205,19 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, onTitl
           {!mobile && <button aria-pressed={bgCompatTranscode} className={`btn btn-outline ${bgCompatTranscode ? 'btn-autonext-on' : ''}`}
             disabled={qualityLoading || playbackSettingSaving}
             onClick={() => savePlaybackSetting('background_compat_transcode', !bgCompatTranscode, setBgCompatTranscode)}
-            title={t("配合“缓存后续 2 集”在后台将后续分集预转为 H.264 兼容格式，切集直接播放；默认关闭")}>
+            title={group ? "按播放顺序为需要转换的分集预转码" : t("配合“缓存后续 2 集”在后台将后续分集预转为 H.264 兼容格式，切集直接播放；默认关闭")}>
             <Zap size={15} />{t("后台转码 ")}{t(bgCompatTranscode ? '开' : '关')}
           </button>}
           {!mobile && <button aria-pressed={autoDelete} className={`btn btn-outline ${autoDelete ? 'btn-autonext-on' : ''}`}
             disabled={qualityLoading || playbackSettingSaving}
-            title={t("看完一集后删除该集的下载文件与播放缓存；开启前需确认")}
+            title={group ? "大集结束时删除本组已播完的原集文件和缓存，跳过的原集保留" : t("看完一集后删除该集的下载文件与播放缓存；开启前需确认")}
             onClick={() => autoDelete ? savePlaybackSetting('auto_delete_watched', false, setAutoDelete) : setConfirmAsk({
               title: '开启看完自动删除',
-              message: '看完一集后，将永久删除该集已下载的视频、在线播放缓存和转码缓存。需要时可重新下载。',
+              message: group ? '大集结束后，将永久删除本组已播完的原集下载文件、在线播放缓存和转码缓存。跳过的原集保留。' : '看完一集后，将永久删除该集已下载的视频、在线播放缓存和转码缓存。需要时可重新下载。',
               okText: '开启自动删除', danger: true,
               onOk: () => savePlaybackSetting('auto_delete_watched', true, setAutoDelete),
             })}>
-            <Trash2 size={15} />{t("看完自动删 ")}{t(autoDelete ? '开' : '关')}
+            <Trash2 size={15} />{group ? '组末清已看 ' : t("看完自动删 ")}{t(autoDelete ? '开' : '关')}
           </button>}
         <div className="player-series-actions">
         {!mobile && <button
@@ -3024,9 +3451,9 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, onTitl
           const owner = stageRef.current?.ownerDocument || document;
           if (owner.fullscreenElement) await owner.exitFullscreen();
           floatingPlayer.toggle();
-        }} onOpenSettings={onNavigate ? () => onNavigate('settings') : undefined} danmaku={showDanmakuControls && !pureWatchMode ? danmaku : null} enhancement={enhancement} continuing={autoAdvancing && !playbackError && !decodeFailed} autoContinue={autoNext && !!findNext(currentIndex)} holdSpeedActive={holdSpeedVisible} shortcuts={shortcuts} onToggleFullscreen={toggleFullscreen} portrait={portrait} windowFill={windowFill} onWindowFill={changeWindowFill} lightsOff={lightsDimmed} onToggleLightsOff={lightsOffEnabled ? toggleLightsOff : undefined} videoRef={videoRef} stageRef={stageRef} source={mediaSource} available={canPlay} immersive={immersive}
+        }} onOpenSettings={onNavigate ? () => onNavigate('settings') : undefined} danmaku={showDanmakuControls && !pureWatchMode ? danmaku : null} enhancement={enhancement} continuing={autoAdvancing && !playbackError && !decodeFailed} autoContinue={!!nextForPlayback(currentIndex)} holdSpeedActive={holdSpeedVisible} shortcuts={shortcuts} onToggleFullscreen={toggleFullscreen} portrait={portrait} windowFill={windowFill} onWindowFill={changeWindowFill} lightsOff={lightsDimmed} onToggleLightsOff={lightsOffEnabled ? toggleLightsOff : undefined} videoRef={videoRef} stageRef={stageRef} source={mediaSource} available={canPlay} immersive={immersive}
           seriesSkip={seriesSkipSettings} onSeriesSkipChange={changeSeriesSkipSettings}
-          seriesTitle={detail?.series_title} episodes={episodes} currentIndex={currentIndex} onEpisodeChange={goToEpisode}
+          seriesTitle={detail?.series_title} episodes={episodes} currentIndex={currentIndex} onEpisodeChange={goToEpisode} grouping={grouping} onGroupSeek={seekInGroup}
           episodesOpen={episodesOpen} onOpenEpisodes={mobile ? () => setEpisodesOpen(true) : undefined}
           onOpenDownloads={mobile ? () => onNavigate?.('manager') : undefined}
           cacheNext={cacheNext} autoNext={autoNext} autoDelete={autoDelete} playbackSettingsBusy={qualityLoading || playbackSettingSaving}
@@ -3036,7 +3463,7 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, onTitl
             ? savePlaybackSetting('auto_delete_watched', false, setAutoDelete)
             : setConfirmAsk({
               title: '开启看完自动删除',
-              message: '看完一集后，将永久删除该集已下载的视频、在线播放缓存和转码缓存。需要时可重新下载。',
+              message: group ? '大集结束后，将永久删除本组已播完的原集下载文件、在线播放缓存和转码缓存。跳过的原集保留。' : '看完一集后，将永久删除该集已下载的视频、在线播放缓存和转码缓存。需要时可重新下载。',
               okText: '开启自动删除', danger: true,
               onOk: () => savePlaybackSetting('auto_delete_watched', true, setAutoDelete),
             }) : undefined}
@@ -3234,8 +3661,9 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, onTitl
       {episodes.some((ep) => ep.locked) && <p className="player-tips">{t("锁定集需在来源平台解锁，本应用不提供解锁；连播会跳过锁定集。")}</p>}
 
       {/* 分集列表 */}
+      {group && <p className="player-tips">第 {group.number} / {grouping.groups.length} 大集 · 原第 {group.range} 集 · 组内连续播放，进度条按可播放原集等分</p>}
       <div className="player-episodes">
-        {episodes.map((ep) => {
+        {(group?.members || episodes).map((ep) => {
           const isCurrent = ep.vid_index === currentIndex;
           return (
             <button
@@ -3322,7 +3750,136 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, onTitl
             title={t("包含当前集，下载至末集；跳过已完成、已排队和锁定集数")}>
             <Download size={15} />{t(followingDownload ? '提交中…' : '从本集下载至末集')}
           </button>
+          {isHongguoSeries && (
+            <>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={downloadDanmaku}
+                aria-label={t("下载视频时同步下载弹幕")}
+                disabled={qualityLoading || danmakuToggleSaving}
+                className={`btn btn-outline player-danmaku-toggle ${downloadDanmaku ? 'is-on' : ''}`}
+                onClick={() => toggleDownloadDanmaku(!downloadDanmaku)}
+                title={t(downloadDanmaku
+                  ? '已开启：在播放页下载本集或批量下载时同步保存 .danmaku.json 弹幕文件'
+                  : '已关闭：播放页仅下载视频；点击可开启同步下载弹幕')}
+              >
+                <span className="player-toggle-dot" aria-hidden="true" />
+                <span>{t("同步下弹幕")}</span>
+              </button>
+              {typeof window.electronAPI?.exportDanmakuOnly === 'function' && (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-outline"
+                    disabled={danmakuExporting || !current || current.locked}
+                    onClick={() => downloadDanmakuOnly([current.vid_index], `第 ${current.vid_index} 集`)}
+                    title={t("仅下载当前集弹幕文件，不下载视频（若本集已下载视频，会自动匹配存放用于离线播放）")}
+                  >
+                    <Download size={15} />{t(danmakuExporting ? '导出中…' : '仅下本集弹幕')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-outline"
+                    disabled={danmakuExporting || !episodes.some(ep => !ep.locked)}
+                    onClick={() => downloadDanmakuOnly(null, '全剧')}
+                    title={t("仅下载全剧可访问分集的弹幕文件，不下载视频；已有完整弹幕的分集会自动跳过")}
+                  >
+                    <Download size={15} />{t(danmakuExporting ? '导出中…' : '仅下全剧弹幕')}
+                  </button>
+                </>
+              )}
+            </>
+          )}
         </div>
+        {danmakuProgress && (
+          <div className={`player-danmaku-progress is-${danmakuProgress.status}`} role="status" aria-live="polite">
+            <div className="player-danmaku-progress-head">
+              <div className="player-danmaku-progress-summary">
+                <span className={`player-danmaku-status-pill is-${danmakuProgress.status}`}>
+                  {danmakuProgress.status === 'running' ? (
+                    <><RefreshCw size={11} className="spin" />{t("下载中")}</>
+                  ) : danmakuProgress.status === 'paused' ? (
+                    <><Pause size={11} />{t("已暂停")}</>
+                  ) : danmakuProgress.status === 'done' ? (
+                    <><Check size={11} />{t("已完成")}</>
+                  ) : danmakuProgress.status === 'cancelled' ? (
+                    t("已取消")
+                  ) : (
+                    t("失败")
+                  )}
+                </span>
+                <span className="player-danmaku-progress-text">
+                  {danmakuProgress.status === 'running' || danmakuProgress.status === 'paused'
+                    ? (
+                      <>
+                        {t("弹幕")}（{t(danmakuProgress.label)}）
+                        {danmakuProgress.total > 0 ? ` · ${danmakuProgress.done} / ${danmakuProgress.total} ${t("集")}` : ''}
+                        {danmakuProgress.vidIndex ? ` · ${t("第 {0} 集", [danmakuProgress.vidIndex])}` : ''}
+                        {danmakuProgress.items > 0 ? ` · ${t("已获取")} ${danmakuProgress.items} ${t("条")}` : ''}
+                      </>
+                    )
+                    : t(danmakuProgress.message || '弹幕导出完成')}
+                </span>
+              </div>
+              <div className="player-danmaku-progress-controls">
+                {(danmakuProgress.status === 'running' || danmakuProgress.status === 'paused') && (
+                  <>
+                    <button
+                      type="button"
+                      className={`btn-chip player-danmaku-ctrl-btn ${danmakuProgress.status === 'paused' ? 'is-resume' : ''}`}
+                      onClick={togglePauseDanmakuExport}
+                    >
+                      {danmakuProgress.status === 'paused'
+                        ? <><Play size={11} />{t("继续")}</>
+                        : <><Pause size={11} />{t("暂停")}</>}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-chip player-danmaku-ctrl-btn"
+                      onClick={cancelDanmakuExport}
+                    >
+                      {t("取消")}
+                    </button>
+                  </>
+                )}
+                {danmakuProgress.status !== 'running' && danmakuProgress.status !== 'paused' && (
+                  <button
+                    type="button"
+                    className="player-danmaku-progress-close"
+                    aria-label={t("关闭")}
+                    onClick={() => setDanmakuProgress(null)}
+                  >
+                    <X size={13} />
+                  </button>
+                )}
+              </div>
+            </div>
+            {danmakuProgress.status !== 'error' && (
+              <div className="player-danmaku-bar-row">
+                <div className="player-danmaku-progress-track">
+                  <div
+                    className={`player-danmaku-progress-fill ${danmakuProgress.status === 'running' && danmakuProgress.percent === 0 ? 'is-indeterminate' : ''}`}
+                    style={{ width: `${Math.max(danmakuProgress.status === 'running' ? 3 : 0, danmakuProgress.percent)}%` }}
+                  />
+                </div>
+                <span className="player-danmaku-pct">{danmakuProgress.percent}%</span>
+              </div>
+            )}
+            {danmakuProgress.directory && (
+              <button
+                type="button"
+                className="player-danmaku-folder-link"
+                title={t("点击打开保存文件夹")}
+                onClick={() => openDanmakuExportFolder(danmakuProgress.directory)}
+              >
+                <Folder size={13} />
+                <span className="player-danmaku-folder-path">{t("保存到：")}{danmakuProgress.directory}</span>
+                <span className="player-danmaku-folder-open">{t("打开文件夹")}</span>
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       </section>
