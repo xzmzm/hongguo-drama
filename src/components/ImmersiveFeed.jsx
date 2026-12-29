@@ -1,4 +1,4 @@
-import { getLanguage, t, useLanguage } from '../i18n';
+import { getLanguage, t, useLanguage, formatCompactCount } from '../i18n';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Player from './Player';
 import useMediaSources from './useMediaSources';
@@ -17,6 +17,7 @@ import {
 } from './immersiveFeedModel.mjs';
 import { Bookmark, Download, Film, Heart, Maximize2, MessageSquare, Minimize2, RefreshCw, Search, Share2, Sparkles, X } from './icons';
 import { applyTasteFilter } from './tasteFilter.mjs';
+import { SHORTCUT_ACTIONS, readShortcuts, shortcutKey } from '../shortcuts';
 import './ImmersiveFeed.css';
 
 const HIDDEN_KEY = 'hongguo:immersive-hidden:v1';
@@ -61,7 +62,8 @@ const readSeriesLock = () => {
 
 const formatCount = value => {
   if (!Number.isFinite(value) || value < 0) return '';
-  if (getLanguage() === 'en') return new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 }).format(value);
+  const compact = formatCompactCount(value);
+  if (compact) return compact;
   if (value >= 100000000) return t('{0}亿', [(value / 100000000).toFixed(value >= 1000000000 ? 0 : 1).replace(/\.0$/, '')]);
   if (value >= 10000) return t('{0}万', [(value / 10000).toFixed(value >= 100000 ? 0 : 1).replace(/\.0$/, '')]);
   return value.toLocaleString(getLanguage());
@@ -522,9 +524,12 @@ export default function ImmersiveFeed({ active = true, target, onNavigate, onTar
     if (!active) return undefined;
     const onKey = event => {
       if (event.defaultPrevented || event.repeat || searchOpen || resolving
-        || event.metaKey || event.ctrlKey || event.altKey
+        || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey
         || event.target?.closest?.('input, textarea, select, [contenteditable="true"]')
         || !['ArrowUp', 'ArrowDown'].includes(event.key)) return;
+      const boundKey = shortcutKey(event);
+      const activeShortcuts = boundKey ? readShortcuts() : null;
+      if (activeShortcuts && SHORTCUT_ACTIONS.some(item => item.id !== 'previous' && item.id !== 'next' && activeShortcuts[item.id] === boundKey)) return;
       event.preventDefault();
       event.stopPropagation();
       revealChrome();
@@ -637,7 +642,7 @@ export default function ImmersiveFeed({ active = true, target, onNavigate, onTar
       });
       if (controller.signal.aborted) return;
       if (!res?.success) throw new Error(res?.error || '搜索失败，请重试');
-      setSearchResults(normalizeImmersiveItems(res.results).slice(0, 20));
+      setSearchResults(normalizeImmersiveItems(res.results).slice(0, 50));
     } catch (cause) {
       if (!controller.signal.aborted) {
         setSearchResults([]);

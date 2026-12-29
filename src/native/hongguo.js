@@ -453,22 +453,30 @@ async function fetchPlayUrlFromWeb(vid, sid, onFailure, signal) {
     throwIfAborted(signal);
     if (error.code === 'PUBLIC_ACCESS_LIMITED') {
       const epIndex = sid ? episodeIndexByVid.get(`${sid}:${vid}`) : null;
-      if (epIndex >= 1 && epIndex <= 10) {
+      let accessibleEpisodes = null;
+      if (/^\d{1,30}$/.test(String(sid || ''))) {
         try {
           const tokens = await fetchWebPublicTokens(sid, signal);
-          const token = tokens[epIndex - 1];
-          if (typeof token === 'string' && /^v\d+_[A-Za-z0-9_-]{8,128}$/.test(token)) {
-            const tokenFallback = await fetchPublicFallbackPlayUrl(token, signal, vid);
-            if (tokenFallback) return tokenFallback;
+          if (tokens.length > 0 && (!epIndex || epIndex > tokens.length)) {
+            accessibleEpisodes = tokens.length;
+          }
+          if (epIndex >= 1 && epIndex <= 10) {
+            const token = tokens[epIndex - 1];
+            if (typeof token === 'string' && /^v\d+_[A-Za-z0-9_-]{8,128}$/.test(token)) {
+              const tokenFallback = await fetchPublicFallbackPlayUrl(token, signal, vid);
+              if (tokenFallback) return tokenFallback;
+            }
           }
         } catch (tokenError) {
           throwIfAborted(signal);
           if (tokenError.code === 'PUBLIC_ACCESS_LIMITED') {
+            if (accessibleEpisodes !== null) tokenError.accessibleEpisodes = accessibleEpisodes;
             onFailure?.(tokenError);
             return null;
           }
         }
       }
+      if (accessibleEpisodes !== null) error.accessibleEpisodes = accessibleEpisodes;
       onFailure?.(error);
       return null;
     }
@@ -955,6 +963,7 @@ async function fetchPlayUrlSingle(vid, sid, options = {}) {
     const allowLowerQuality = options.allowLowerQuality === true && quality !== 'auto';
     const preferH264 = options.preferH264 === true;
     const preferCodec = !preferH264 && (options.preferCodec === 'h264' || options.preferCodec === 'hevc') ? options.preferCodec : '';
+    const avoidBytevc2 = options.avoidBytevc2 === true;
     const contentType = ['1001', '1004'].includes(String(options.content_type || options.contentType)) ? String(options.content_type || options.contentType) : '1004';
     const sdkBatchVids = Array.isArray(options.sdkBatchVids) ? options.sdkBatchVids : undefined;
     const sdkFresh = options.sdkFresh === true;
@@ -963,15 +972,15 @@ async function fetchPlayUrlSingle(vid, sid, options = {}) {
           ? (Array.isArray(options.sourceOrder) ? options.sourceOrder.map(String).filter(id => playbackSourceOrder.SOURCE_IDS.includes(id)) : [])
           : playbackSourceOrder.normalizeSourceOrder(options.sourceOrder))
       : playbackSourceOrder.getEnabledSourceOrder();
-    const cacheKey = `play:${sid || ''}:${vid}${quality === 'auto' ? '' : `:${quality}`}${contentType === '1004' ? '' : `:type-${contentType}`}${skipWeb ? ':fallback' : ''}${allowLowerQuality ? ':lower-quality' : ''}${preferH264 ? ':h264' : ''}${preferCodec === 'hevc' ? ':hevc' : ''}:order-${sourceOrder.join('-')}`;
+    const cacheKey = `play:${sid || ''}:${vid}${quality === 'auto' ? '' : `:${quality}`}${contentType === '1004' ? '' : `:type-${contentType}`}${skipWeb ? ':fallback' : ''}${allowLowerQuality ? ':lower-quality' : ''}${preferH264 ? ':h264' : ''}${preferCodec === 'hevc' ? ':hevc' : ''}${avoidBytevc2 ? ':no-bytevc2' : ''}:order-${sourceOrder.join('-')}`;
     const result = options.bypassCache === true
       ? await fetchPlayUrlFresh(
           vid, sid, skipWeb, options.signal, quality, allowLowerQuality, contentType,
-          options.sdkPriority === true, sdkBatchVids, sdkFresh, sourceOrder, preferH264, preferCodec,
+          options.sdkPriority === true, sdkBatchVids, sdkFresh, sourceOrder, preferH264, preferCodec, avoidBytevc2,
         )
       : await cachedRequest(cacheKey, 30000, signal => fetchPlayUrlFresh(
           vid, sid, skipWeb, signal, quality, allowLowerQuality, contentType,
-          options.sdkPriority === true, sdkBatchVids, sdkFresh, sourceOrder, preferH264, preferCodec,
+          options.sdkPriority === true, sdkBatchVids, sdkFresh, sourceOrder, preferH264, preferCodec, avoidBytevc2,
         ), options);
     throwIfAborted(options.signal);
     // Last-resort web 360P fallback must not stay cached when App providers are enabled,
@@ -1039,7 +1048,13 @@ function classifySourceFailure(source, error) {
   if (code === 'ERR_CANCELED') return { source, code, message: '已取消 App 片源请求' };
   if (code === 'PUBLIC_ACCESS_LIMITED' || code === 'public_fallback_unavailable'
       || code === 'protected_playback_unavailable') {
-    return { source, code: 'PUBLIC_ACCESS_LIMITED', message: '官网公开片源不提供本集，需在官方 App 观看' };
+    const accessibleEpisodes = Number(error?.accessibleEpisodes);
+    return {
+      source,
+      code: 'PUBLIC_ACCESS_LIMITED',
+      message: '官网公开片源不提供本集，需在官方 App 观看',
+      ...(Number.isSafeInteger(accessibleEpisodes) && accessibleEpisodes > 0 ? { accessibleEpisodes } : {}),
+    };
   }
   const networkDetails = { DNS: 'DNS 解析失败', CONNECTION: '连接失败', TLS: 'TLS 证书或握手失败' };
   const network = typeof error?.networkFailure === 'string' && Object.hasOwn(networkDetails, error.networkFailure)
@@ -1114,7 +1129,7 @@ function meetsRequestedQuality(result, quality, preferH264 = false) {
 
 async function fetchPlayUrlFresh(vid, sid, skipWeb = false, signal, quality = 'auto', allowLowerQuality = false,
   contentType = '1004', sdkPriority = false, sdkBatchVids = undefined, sdkFresh = false, sourceOrderOverride = null,
-  preferH264 = false, preferCodec = '') {
+  preferH264 = false, preferCodec = '', avoidBytevc2 = false) {
   throwIfAborted(signal);
   const sources = [];
   const requestedOrder = sourceOrderOverride || playbackSourceOrder.getEnabledSourceOrder();
@@ -1132,7 +1147,7 @@ async function fetchPlayUrlFresh(vid, sid, skipWeb = false, signal, quality = 'a
   const fetchApp = async (attemptSignal) => {
     try {
       return await require('./app-source').fetchAppPlayUrl(String(vid), {
-        quality, allowLowerQuality, preferH264, preferCodec, allowV8: true, allowSdk: false,
+        quality, allowLowerQuality, preferH264, preferCodec, avoidBytevc2, allowV8: true, allowSdk: false,
         sdkPriority, contentType, signal: attemptSignal,
       });
     } catch (error) {
@@ -1169,8 +1184,15 @@ async function fetchPlayUrlFresh(vid, sid, skipWeb = false, signal, quality = 'a
   const deferLowerQuality = allowLowerQuality || (quality === 'auto' && !preferH264);
   const acceptOrDefer = result => {
     if (!result?.url) return null;
-    if (!deferLowerQuality || meetsRequestedQuality(result, quality, preferH264)) return result;
-    if (!bestLower || resultShortSide(result) > resultShortSide(bestLower)) bestLower = result;
+    const isBytevc2 = String(result.codec || '').toLowerCase() === 'bytevc2';
+    if (avoidBytevc2 && isBytevc2) return null;
+    if (!isBytevc2 && (!deferLowerQuality || meetsRequestedQuality(result, quality, preferH264))) return result;
+    const resultPixels = resultShortSide(result);
+    const bestPixels = bestLower ? resultShortSide(bestLower) : -1;
+    const bestIsBytevc2 = bestLower ? String(bestLower.codec || '').toLowerCase() === 'bytevc2' : false;
+    if (!bestLower || resultPixels > bestPixels || (resultPixels === bestPixels && bestIsBytevc2 && !isBytevc2)) {
+      bestLower = result;
+    }
     return null;
   };
 
@@ -1187,7 +1209,7 @@ async function fetchPlayUrlFresh(vid, sid, skipWeb = false, signal, quality = 'a
       } else if (provider === 'app_race') {
         try {
           const result = await require('./app-race-source').fetchAppRacePlayUrl(String(vid), {
-            quality, allowLowerQuality, preferH264, preferCodec, contentType,
+            quality, allowLowerQuality, preferH264, preferCodec, avoidBytevc2, contentType,
             batchVids: sdkBatchVids, bypassCache: sdkFresh === true, signal: attemptSignal,
           });
           throwIfAborted(signal);
@@ -1202,7 +1224,7 @@ async function fetchPlayUrlFresh(vid, sid, skipWeb = false, signal, quality = 'a
       } else if (provider === 'sdk') {
         try {
           const result = await require('./app-source').fetchAppPlayUrl(String(vid), {
-            quality, allowLowerQuality, preferH264, preferCodec, allowV8: false, allowSdk: true,
+            quality, allowLowerQuality, preferH264, preferCodec, avoidBytevc2, allowV8: false, allowSdk: true,
             preferSdk: true, parallelSdk: true, sdkPriority: sdkPriority === true,
             contentType, sdkBatchVids, sdkFresh, signal: attemptSignal,
           });
@@ -1683,4 +1705,5 @@ module.exports = {
   WEB_REFERER,
   markWebMediaFailure,
   preferFastCdn,
+  classifySourceFailure,
 };

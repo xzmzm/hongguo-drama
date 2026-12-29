@@ -1,13 +1,14 @@
 import { t, useLanguage } from './i18n';
 // 红果短剧：版本及发行状态见 package.json 和 docs/release-6.4.md。
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
-import { Film, Download, Settings, Play, Home, Search, Clock, User, Moon, Sun, Sparkles, Activity } from './components/icons';
+import { Film, Download, Settings, Play, Home, Search, Clock, User, Moon, Sun, Sparkles, Activity, Calendar } from './components/icons';
 import HongguoDownload from './components/HongguoDownload';
 import DownloadManager from './components/DownloadManager';
 import SettingsPage from './components/Settings';
 import DiagnosticsSettings from './components/DiagnosticsSettings';
 import Player from './components/Player';
 import Browse from './components/Browse';
+import NewDramas from './components/NewDramas';
 import PageMenu from './components/PageMenu';
 import WatchHistory from './components/WatchHistory';
 import { initializeTheme, setThemePreference } from './theme';
@@ -35,6 +36,7 @@ const resolveInitialPage = (...args) => (typeof sidebarModules.resolveInitialPag
 const MENU = [
   { id: 'browse', label: '发现短剧', icon: Home },
   { id: 'feed', label: '热播推荐', icon: Film },
+  { id: 'new-dramas', label: '新剧查询', icon: Calendar },
   { id: 'immersive', label: '沉浸刷剧', icon: Sparkles },
   { id: 'download', label: '搜索短剧', icon: Search },
   { id: 'player', label: '我的剧库', icon: Play },
@@ -127,6 +129,8 @@ export default function App({ platformPages = {} }) {
   const [calendarOpening, setCalendarOpening] = useState('');
   const [visited, setVisited] = useState(() => [resolveInitialPage(getEffectiveHiddenSidebarItems(readHiddenSidebarItems(), readPureWatchMode()))]);
   const [storageError, setStorageError] = useState('');
+  const [storageErrorRetryable, setStorageErrorRetryable] = useState(false);
+  const [storageRetrying, setStorageRetrying] = useState(false);
   const [updateSummary, setUpdateSummary] = useState({
     hasUpdate: false,
     version: '',
@@ -222,6 +226,31 @@ export default function App({ platformPages = {} }) {
     setStorageError(data === null ? '' : data?.error || '数据保存失败，请检查磁盘空间和目录权限后重试。');
   }), []);
 
+  useEffect(() => {
+    return window.electronAPI.onStorageError?.((data) => {
+      setStorageErrorRetryable(Boolean(data && data.retryable));
+      if (data === null) setStorageRetrying(false);
+    });
+  }, []);
+
+  const handleRetrySaveStore = async () => {
+    if (storageRetrying) return;
+    setStorageRetrying(true);
+    try {
+      const result = await window.electronAPI.retrySaveStore?.();
+      if (result?.success) {
+        setStorageError('');
+        setStorageErrorRetryable(false);
+      } else if (result && result.success === false && result.error) {
+        setStorageError(result.error);
+      }
+    } catch (error) {
+      setStorageError(error?.message || '数据保存失败，请检查磁盘空间和目录权限后重试。');
+    } finally {
+      setStorageRetrying(false);
+    }
+  };
+
   // 主进程发来的导航指令（例如浏览页点「立即播放」）
   useEffect(() => {
     if (!window.electronAPI.onNavigate) return undefined;
@@ -283,6 +312,8 @@ export default function App({ platformPages = {} }) {
         return playerMounted ? <Player portrait={layout === 'portrait'} episodesOpen={episodesOpen} setEpisodesOpen={setEpisodesOpen} actionsHidden={actionsHidden || (borderless && layout === 'portrait')} active={page === id} target={playerTarget} onSeriesSelected={rememberPlayerSeries} onFloatingChange={setFloatingPlayer} onNavigate={navigate} lightsOffEnabled={lightsOffEnabled} lightsDimmed={lightsDimmed} onToggleLightsOff={toggleLightsDimmed} /> : null;
       case 'feed':
         return page === 'feed' ? <DramaFeed onNavigate={navigate} /> : null;
+      case 'new-dramas':
+        return <NewDramas active={page === id} onNavigate={navigate} />;
       case 'immersive':
         return <ImmersiveFeed active={page === id} target={playerTarget} onNavigate={navigate}
           onStageChange={setImmersiveStage}
@@ -538,7 +569,7 @@ export default function App({ platformPages = {} }) {
           <button className="btn btn-outline btn-sm" disabled={wakeSettingsOpening} onClick={() => toggleStealth(false)}>{t("退出小窗")}</button>
         </div></div>}
         {stealthError && <div className="app-storage-error" role="alert">{t(stealthError)}</div>}
-        {storageError && <div className="app-storage-error" role="alert"><span>{t(storageError)}</span><button className="btn btn-outline btn-sm" onClick={() => setStorageError('')}>{t("关闭提示")}</button></div>}
+        {storageError && <div className="app-storage-error" role="alert"><span>{t(storageError)}</span><div className="app-storage-error-actions">{storageErrorRetryable && <button className="btn btn-primary btn-sm" disabled={storageRetrying} onClick={handleRetrySaveStore}>{t(storageRetrying ? "正在重试..." : "重试保存")}</button>}<button className="btn btn-outline btn-sm" onClick={() => { setStorageError(''); setStorageErrorRetryable(false); }}>{t("关闭提示")}</button></div></div>}
         {visited.map((id) => <main className="main-content" data-page={id} hidden={page !== id} key={id}>{renderPage(id)}</main>)}
         {mobile && <nav className="mobile-navigation" aria-label={t("手机主导航")}>
           {MENU.filter(item => ['browse','download','player','history'].includes(item.id)).map(item => {

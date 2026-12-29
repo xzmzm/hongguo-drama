@@ -1,4 +1,4 @@
-import { t, useLanguage } from '../i18n';
+import { t, translateMetric, useLanguage } from '../i18n';
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import useDialogKeyboard from './useDialogKeyboard';
 import './Browse.css';
@@ -8,6 +8,17 @@ import { Film, RefreshCw, ExternalLink, Download, Play, Check, X, Search } from 
 import { isSubmitKey, parseEpisodeRange } from './episodeRange';
 import { rememberCatalogTitles } from '../searchHistory';
 import { applyTasteFilter } from './tasteFilter.mjs';
+import { chooseBalancedBrowseColumns, computeNaturalBrowseColumns, posterScaleForSize } from './browseGridColumns.mjs';
+import SeriesQuickActions from './SeriesQuickActions';
+import {
+  formatRatingText,
+  formatRatingCountText,
+  formatHeatText,
+  formatFavoriteText,
+  formatPlayCountText,
+  formatEpisodeText,
+  mergeSeriesMetrics,
+} from './seriesMetrics.mjs';
 
 const PAGE_CACHE_TTL_MS = 60_000;
 const LIST_TIMEOUT_MS = 25_000;
@@ -15,6 +26,7 @@ const PAGE_CACHE_KEY = 'hongguo.catalog.page.v1';
 const CATALOG_CHANNEL_KEY = 'hongguo.catalog.channel.v1';
 const PAGE_CACHE_MAX = 8;
 const PAGE_CACHE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const isRankingCategory = slug => typeof slug === 'string' && (slug.startsWith('hot-') || slug === 'new-drama-rank');
 
 function readPageCacheFile() {
   try {
@@ -96,6 +108,8 @@ function Browse({ onNavigate, active = true }) {
   const viewRef = useRef({ source: '', category: '', channel: '', genre: '', page: 0 });
   const resultsRef = useRef(results);
   const listTimer = useRef(null);
+  const gridRef = useRef(null);
+  const [naturalCols, setNaturalCols] = useState(0);
   const toastTimer = useRef(null);
   resultsRef.current = results;
 
@@ -195,7 +209,7 @@ function Browse({ onNavigate, active = true }) {
       // page the user is already on when refreshing another page or after an expired back.
       const useCached = cached && (!appCatalog || !sameView || samePage);
       const fallbackUrl = source === 'hongguo' && catalogChannel === 'web'
-        ? `https://hongguoduanju.com/${cat.startsWith('hot-') ? 'rank' : 'category'}/${encodeURIComponent(cat)}${gen ? `/${encodeURIComponent(gen)}` : ''}${pg > 1 ? `?page=${pg}` : ''}` : '';
+        ? `https://hongguoduanju.com/${cat === 'new-drama' || cat === 'new-drama-rank' ? 'rank/new-drama' : `${isRankingCategory(cat) ? 'rank' : 'category'}/${encodeURIComponent(cat)}`}${gen ? `/${encodeURIComponent(gen)}` : ''}${pg > 1 ? `?page=${pg}` : ''}` : '';
       setUnsupported(false);
       setError('');
       setRefreshNotice('');
@@ -252,7 +266,7 @@ function Browse({ onNavigate, active = true }) {
         setMeta(next.meta);
         setSourceUrl(next.sourceUrl);
         if (next.results.length) {
-          if (!cat.startsWith('hot-')) {
+          if (!isRankingCategory(cat)) {
             discoveryPages.delete(queryKey);
             discoveryPages.set(queryKey, next);
             if (discoveryPages.size > 24) discoveryPages.delete(discoveryPages.keys().next().value);
@@ -264,7 +278,7 @@ function Browse({ onNavigate, active = true }) {
             const sameOrder = previousResults.length === next.results.length
               && previousResults.every((item, index) => String(item.series_id) === String(next.results[index]?.series_id));
             setRefreshNotice(sameOrder
-              ? cat.startsWith('hot-')
+              ? isRankingCategory(cat)
                 ? `刷新完成：来源榜单顺序未变化（${next.results.length} 部）。`
                 : `刷新完成：来源返回的短剧及顺序未变化（${next.results.length} 部）。`
               : `刷新完成：片单已更新（${next.results.length} 部）。`);
@@ -404,7 +418,7 @@ function Browse({ onNavigate, active = true }) {
   };
 
   const switchCategory = (slug) => {
-    if (!slug.startsWith('hot-') && slug !== 'comic') return selectDiscoveryBatch(slug, '');
+    if (!isRankingCategory(slug) && slug !== 'comic') return selectDiscoveryBatch(slug, '');
     if (slug === category) return;
     invalidateList();
     refreshFirstPage.current = false;
@@ -419,7 +433,7 @@ function Browse({ onNavigate, active = true }) {
   };
 
   const switchGenre = (slug) => {
-    if (!category.startsWith('hot-') && category !== 'comic') return selectDiscoveryBatch(category, slug);
+    if (!isRankingCategory(category) && category !== 'comic') return selectDiscoveryBatch(category, slug);
     if (slug === genre) return;
     invalidateList();
     refreshToFirstPage.current = false;
@@ -484,9 +498,20 @@ function Browse({ onNavigate, active = true }) {
         progress: statusMap[ep.vid_index] ? statusMap[ep.vid_index].progress : 0,
         fileUrl: statusMap[ep.vid_index] ? statusMap[ep.vid_index].fileUrl : null,
       }));
-      setDetail({ ...data, episodes, completedCount: episodes.filter((e) => e.status === 'completed').length });
+      const initialDetail = mergeSeriesMetrics(item, {
+        ...data,
+        episodes,
+        completedCount: episodes.filter((e) => e.status === 'completed').length,
+      });
+      setDetail(initialDetail);
       // 默认全选未下载的免费公开集（跳过海外会员付费集 account_locked，防手滑批量抓取封号）
       setSelectedIdx(new Set(episodes.filter((e) => !e.locked && !e.account_locked && e.status !== 'completed').map((e) => e.vid_index)));
+      if (/^\d{6,30}$/.test(String(item.series_id)) && typeof window.electronAPI?.getPublicDetails === 'function') {
+        window.electronAPI.getPublicDetails(item.series_id).then((pub) => {
+          if (request !== detailRequest.current || !pub?.success) return;
+          setDetail(prev => (prev && String(prev.series_id) === String(item.series_id) ? mergeSeriesMetrics(prev, pub) : prev));
+        }).catch(() => {});
+      }
     } catch (e) {
       if (request === detailRequest.current) showToast('打开失败: ' + e.message, 'error');
     } finally {
@@ -591,6 +616,33 @@ function Browse({ onNavigate, active = true }) {
     return out.sort((a, b) => a - b);
   }, [totalPages, displayedPage]);
 
+  useEffect(() => {
+    if (mobile || !active || typeof window === 'undefined') return undefined;
+    const node = gridRef.current;
+    if (!node) return undefined;
+    const measure = () => {
+      const width = node.clientWidth || node.getBoundingClientRect?.().width || 0;
+      const gap = width && window.innerWidth <= 960 ? 16 : 20;
+      const scale = posterScaleForSize(document.documentElement?.getAttribute?.('data-poster-size'));
+      setNaturalCols(computeNaturalBrowseColumns(width, window.innerWidth, scale, gap));
+    };
+    measure();
+    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(measure) : null;
+    ro?.observe(node);
+    const mo = typeof MutationObserver === 'function' && document.documentElement
+      ? new MutationObserver(measure)
+      : null;
+    mo?.observe(document.documentElement, { attributes: true, attributeFilter: ['data-poster-size'] });
+    window.addEventListener?.('resize', measure);
+    return () => {
+      ro?.disconnect();
+      mo?.disconnect();
+      window.removeEventListener?.('resize', measure);
+    };
+  }, [active, mobile, loading, visibleResults.length]);
+
+  const balancedCols = mobile ? null : chooseBalancedBrowseColumns(naturalCols, visibleResults.length);
+
   return (
     <div className="browse-container">
       <div className="browse-header">
@@ -616,7 +668,7 @@ function Browse({ onNavigate, active = true }) {
       {/* 分类 tab */}
       {source === 'hongguo' && [false, true].map(ranking => {
         const group = (categories.length ? categories : [{ slug: 'real-drama', label: '真人剧' }])
-          .filter(c => c.slug.startsWith('hot-') === ranking);
+          .filter(c => (c.group === 'rank' || isRankingCategory(c.slug)) === ranking);
         return group.length > 0 && <div className="browse-cats" role="group" aria-label={t(ranking ? '热播榜单' : '短剧分类')} key={String(ranking)}>
         <span className="browse-nav-label">{t(ranking ? '热播榜' : '分类')}</span>
         {group.map((c) => (
@@ -634,7 +686,7 @@ function Browse({ onNavigate, active = true }) {
 
       {sourcesError && <p className="browse-source-note" role="status">{t("来源列表更新失败，暂用上次列表。可在设置重新保存来源后重试。")}</p>}
       {source === 'hongguo' && catalogChannel === 'app' && <p className="browse-source-note" role="status">{t("App 快速线路只显示部分片单；需要更完整的目录时请切换到“官网”。")}</p>}
-      {source.startsWith('custom:') && <p className="browse-source-note">{t("来自 ")}{mediaSourceLabel(source, mediaSources)}{t(" 的接口目录，按来源顺序显示，不代表热播榜。")}</p>}
+      {source.startsWith('custom:') && <p className="browse-source-note">{t("来自 ")}{t(mediaSourceLabel(source, mediaSources))}{t(" 的接口目录，按来源顺序显示，不代表热播榜。")}</p>}
       {source === 'xifan' && <p className="browse-source-note">{t("当前提供题材分类，西饭热播榜暂未接入。")}</p>}
       {source === 'reelshort' && <p className="browse-source-note">{t("官网公开片单，按原顺序显示，每类最多 12 部；当前只提供首页快照，无后续分页。如需按个人会员权限观看，可在「设置 → 内置来源」登录官网账号（请勿批量抓取或拼命下载，极易封号）。")}</p>}
       {source === 'dramabox' && <p className="browse-source-note">{t("DramaBox 官网公开片单；如需按个人会员权限观看，可在「设置 → 内置来源」登录官网账号（请勿批量抓取或拼命下载，极易封号）。")}</p>}
@@ -709,9 +761,19 @@ function Browse({ onNavigate, active = true }) {
       {loading && results.length === 0 ? (
         <div className="browse-loading-state" role="status"><div className="browse-loading"><RefreshCw size={18} className="spin" /><span>{t("正在加载")}{t(categories.find((item) => item.slug === category)?.label || '短剧')}…</span><button className="btn btn-outline btn-sm" onClick={cancelList}>{t("取消加载")}</button></div><div className="poster-skeletons" aria-hidden="true">{t(Array.from({ length: 5 }, (_, i) => <div className="poster-skeleton" key={i}><div /><span /><span /></div>))}</div></div>
       ) : (
-        <div className="browse-grid">
+        <div
+          className="browse-grid"
+          ref={gridRef}
+          style={balancedCols ? { gridTemplateColumns: `repeat(${balancedCols}, minmax(0, 1fr))` } : undefined}
+        >
           {visibleResults.map((item) => {
             const dl = downloadedMap[String(item.series_id)];
+            const heatText = formatHeatText(item);
+            const playText = formatPlayCountText(item.play_count);
+            const ratingText = formatRatingText(item.rating);
+            const favText = formatFavoriteText(item.favorite_count);
+            const coverMetric = heatText || playText;
+            const showPlayInMeta = Boolean(playText && heatText);
             return (
               <div className="browse-card-item" key={item.series_id}>
               <button
@@ -728,8 +790,11 @@ function Browse({ onNavigate, active = true }) {
                   ) : (
                     <div className="cover-placeholder"><Film size={22} /></div>
                   )}
+                  {coverMetric && (
+                    <span className="browse-cover-metric">{heatText ? `🔥 ${translateMetric(coverMetric)}` : translateMetric(coverMetric)}</span>
+                  )}
                   {(item.episode_label || item.episode_count > 0) && (
-                    <span className="browse-ep-badge">{t(item.episode_label || `${item.episode_count} 集`)}</span>
+                    <span className="browse-ep-badge">{t(item.episode_label || formatEpisodeText(item))}</span>
                   )}
                   {dl && dl.completed > 0 && (
                     <span className="browse-dl-badge">
@@ -745,15 +810,43 @@ function Browse({ onNavigate, active = true }) {
                 <div className="browse-card-title">{item.series_title}</div>
                 {item.completion_status === 'completed' && <div className="browse-completion-label">{t("已完结")}</div>}
                 {item.completion_status === 'ongoing' && <div className="browse-completion-label">{t("更新中")}</div>}
-                {item.heat && <div className="browse-card-heat">{t(item.heat)}</div>}
+                {(ratingText || favText || showPlayInMeta) && (
+                  <div className="browse-card-metrics">
+                    {ratingText && <span className="browse-metric-rating" title={t("评分")}>★ {translateMetric(ratingText)}</span>}
+                    {favText && <span className="browse-metric-item" title={t("收藏")}>{translateMetric(favText)}</span>}
+                    {showPlayInMeta && <span className="browse-metric-item" title={t("播放")}>{translateMetric(playText)}</span>}
+                  </div>
+                )}
                 {item.tags && item.tags.length > 0 && (
                   <div className="browse-card-tags">
                     {item.tags.slice(0, 2).map((tag) => (
-                      <span key={tag} className="browse-tag">{tag}</span>
+                      <span key={tag} className="browse-tag">{translateMetric(tag)}</span>
                     ))}
                   </div>
                 )}
               </button>
+              {!mobile && (
+                <div className="browse-card-quick-actions">
+                  <button
+                    type="button"
+                    className="btn btn-outline btn-sm"
+                    disabled={openingId === item.series_id}
+                    onClick={() => openSeries(item, false)}
+                  >
+                    {t("查看")}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={openingId === item.series_id}
+                    onClick={() => openSeries(item, true)}
+                    aria-label={t(`播放：${item.series_title}`)}
+                  >
+                    <Play size={13} />
+                    {t(openingId === item.series_id ? '打开中…' : '播放')}
+                  </button>
+                </div>
+              )}
               {mobile && <button className="mobile-drama-details" aria-label={t(`详情与下载：${item.series_title}`)} onClick={() => openSeries(item, false)}>{t(openingId === item.series_id ? '正在打开…' : '详情与下载')}</button>}
               </div>
             );
@@ -811,7 +904,39 @@ function Browse({ onNavigate, active = true }) {
                     {detail.cover && <img key={detail.cover} src={detail.cover} alt="" className="browse-drawer-cover" referrerPolicy="no-referrer" onError={(e) => { e.currentTarget.style.display = 'none'; }} />}
                     <div className="browse-drawer-meta">
                       <div className="browse-drawer-count">
-                        {mediaSourceLabel(detail.series_id, mediaSources)}{t(" · 共 ")}{t(detail.total)}{t(" 集 · 已下载 ")}<b>{t(detail.completedCount)}</b>{t(" 集")}</div>
+                        {t(mediaSourceLabel(detail.series_id, mediaSources))}{t(" · 共 ")}{t(detail.total)}{t(" 集 · 已下载 ")}<b>{t(detail.completedCount)}</b>{t(" 集")}</div>
+                      {(formatRatingText(detail.rating) || formatHeatText(detail) || formatFavoriteText(detail.favorite_count) || formatPlayCountText(detail.play_count)) && (
+                        <div className="series-metrics-bar">
+                          {formatRatingText(detail.rating) && (
+                            <span className="series-metric-rating">
+                              <strong>★ {translateMetric(formatRatingText(detail.rating))}</strong>
+                              {formatRatingCountText(detail.rating_count) && <small>{translateMetric(formatRatingCountText(detail.rating_count))}</small>}
+                            </span>
+                          )}
+                          {formatHeatText(detail) && <span className="series-metric-item series-metric-heat">🔥 {translateMetric(formatHeatText(detail))}</span>}
+                          {formatFavoriteText(detail.favorite_count) && <span className="series-metric-item">{translateMetric(formatFavoriteText(detail.favorite_count))}</span>}
+                          {formatPlayCountText(detail.play_count) && <span className="series-metric-item">{translateMetric(formatPlayCountText(detail.play_count))}</span>}
+                        </div>
+                      )}
+                      {Array.isArray(detail.tags) && detail.tags.length > 0 && (
+                        <div className="series-metric-tags">
+                          {detail.tags.slice(0, 8).map(tag => <span key={tag} className="series-metric-tag">{translateMetric(tag)}</span>)}
+                        </div>
+                      )}
+                      <SeriesQuickActions
+                        seriesId={detail.series_id}
+                        title={detail.series_title}
+                        cover={detail.cover}
+                        upcoming={detail.upcoming === true || detail.total === 0 || !detail.episodes?.length}
+                        showLocalFavorite
+                        showAccountFollow
+                        showAccountReserve={detail.upcoming === true || detail.total === 0 || !detail.episodes?.length}
+                        className="browse-drawer-quick-actions"
+                        onFeedback={(text, type) => showToast(text, type)}
+                      />
+                      {!mobile && detail.description && (
+                        <p className="browse-drawer-desc">{detail.description}</p>
+                      )}
                       {detail.web_accessible_episodes != null && detail.web_accessible_episodes < detail.total && (
                         <div className="browse-drawer-sub">{t("网页源提供前 ")}{t(detail.web_accessible_episodes)}{t(" 集，后续集数自动尝试 App 片源。")}</div>
                       )}

@@ -71,7 +71,7 @@ async function mount(file, api, props = {}, storage = null) {
     cache.set(resolved, module);
     const localRequire = (spec) => {
       if (spec === 'react' || spec === 'react/jsx-runtime' || spec === 'react/jsx-dev-runtime') return react;
-      if (spec === '../i18n' || spec === './i18n') return { t: require('../i18n/translator.mjs').formatMessage, useLanguage() {}, getLanguage: () => 'zh-CN' };
+      if (spec === '../i18n' || spec === './i18n') return { t: require('../i18n/translator.mjs').formatMessage, useLanguage() {}, getLanguage: () => 'zh-CN', translateMetric: text => text };
       if (spec === 'react-dom') return { createPortal: children => children };
       if (spec.endsWith('.css')) return {};
       if (spec.startsWith('.')) {
@@ -883,17 +883,18 @@ async function mount(file, api, props = {}, storage = null) {
     assert.equal(calls.at(-1).catalogChannel, undefined, 'other providers must not receive the Hongguo route');
     ui.unmount();
   });
-  await test('browse category clicks advance each discovery catalog while four heat rankings stay fixed', async () => {
+  await test('browse category clicks advance each discovery catalog while heat and new-drama rankings stay fixed', async () => {
     const calls = [];
-    const slugs = ['real-drama', 'comic-drama', 'ai-drama'];
-    const ranks = ['hot-drama', 'hot-real-drama', 'hot-comic-drama', 'hot-ai-drama'];
+    const slugs = ['real-drama', 'new-drama', 'comic-drama', 'ai-drama'];
+    const ranks = ['hot-drama', 'new-drama-rank', 'hot-real-drama', 'hot-comic-drama', 'hot-ai-drama'];
     const ui = await mount('Browse', {
       getSeriesList: async () => [],
       browseCategories: async () => [...slugs, ...ranks].map(slug => ({ slug, label: slug })),
       browseList: async request => {
         calls.push(request);
+        const isRank = request.category.startsWith('hot-') || request.category === 'new-drama-rank';
         return { success: true, results: [{ series_id: `${request.category}:${request.genre}:${request.page}`, series_title: `${request.category}第${request.page}批` }],
-          hasMore: request.page < 3, genres: request.category.startsWith('hot-') ? [] : [{ slug: 'cate_165', label: '悬疑' }] };
+          hasMore: request.page < 3, genres: isRank ? [] : [{ slug: 'cate_165', label: '悬疑' }] };
       },
     });
     await ui.flush();
@@ -1744,6 +1745,44 @@ async function mount(file, api, props = {}, storage = null) {
     ui.find(n => n.props['aria-label'] === '下载目录').props.onChange({ target: { value: '/next' } }); ui.render();
     await ui.button('保存设置').props.onClick(); await ui.flush();
     assert.equal(stored.auto_delete_watched, false, 'successful save clears the earlier edit intent');
+    ui.unmount();
+  });
+  await test('settings download_codec and concurrency selects save immediately and roll back on failure', async () => {
+    let stored = { root: '/old', download_codec: 'h264', max_concurrent: 3, max_concurrent_transcode: 1 };
+    let failSave = false;
+    const submitted = [];
+    const ui = await mount('Settings', {
+      getSettings: async () => ({ ...stored }),
+      saveSettings: async next => {
+        submitted.push({ ...next });
+        if (failSave) return { success: false, error: '写入失败' };
+        stored = { ...stored, ...next };
+        return { success: true };
+      },
+    });
+    await ui.flush();
+    const codecSelect = () => ui.find(n => n.props.id === 'default-download-codec');
+    const dlSelect = () => ui.find(n => n.props['aria-label'] === '最大并发下载数');
+    const transcodeSelect = () => ui.find(n => n.props.id === 'max-concurrent-transcode');
+    await codecSelect().props.onChange({ target: { value: 'hevc' } }); await ui.flush();
+    assert.deepEqual(submitted.at(-1), { download_codec: 'hevc' });
+    assert.equal(stored.download_codec, 'hevc');
+    assert.equal(codecSelect().props.value, 'hevc');
+
+    await dlSelect().props.onChange({ target: { value: '8' } }); await ui.flush();
+    assert.deepEqual(submitted.at(-1), { max_concurrent: 8 });
+    assert.equal(stored.max_concurrent, 8);
+
+    await transcodeSelect().props.onChange({ target: { value: '6' } }); await ui.flush();
+    assert.deepEqual(submitted.at(-1), { max_concurrent_transcode: 6 });
+    assert.equal(stored.max_concurrent_transcode, 6);
+    assert.equal(transcodeSelect().props.value, 6);
+
+    // Failed save must roll back UI value and show alert.
+    failSave = true;
+    await transcodeSelect().props.onChange({ target: { value: '2' } }); await ui.flush();
+    assert.equal(transcodeSelect().props.value, 6);
+    assert.ok(ui.text().includes('写入失败'));
     ui.unmount();
   });
 

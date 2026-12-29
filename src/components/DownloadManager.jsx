@@ -35,6 +35,23 @@ const isWaitingRetry = task => task.status === 'failed' && !!task.retryAt;
 const needsManualRetry = task => task.status === 'stopped' || task.status === 'failed' && !isWaitingRetry(task);
 const seriesKey = task => task.hongguoInfo?.series_id != null ? `series:${task.hongguoInfo.series_id}` : `task:${task.id}`;
 const seriesLabel = task => task.hongguoInfo?.series_title || task.title || task.filename || '';
+const UNKNOWN_RESOLUTION_KEY = '__unknown__';
+
+function taskResolutionPixels(task) {
+  const raw = String(task?.actualQuality || '').trim();
+  const match = /^(\d{2,5})p?$/i.exec(raw);
+  const px = match ? Number.parseInt(match[1], 10) : 0;
+  return Number.isFinite(px) && px > 0 ? px : 0;
+}
+
+function taskResolutionKey(task) {
+  const px = taskResolutionPixels(task);
+  return px > 0 ? `${px}p` : UNKNOWN_RESOLUTION_KEY;
+}
+
+function formatResolutionTag(key) {
+  return key && key !== UNKNOWN_RESOLUTION_KEY ? key.toUpperCase() : '';
+}
 
 function sortTasks(list) {
   const key = seriesKey;
@@ -87,10 +104,18 @@ function DownloadManager({ onNavigate, active = true }) {
   const [mergePreview, setMergePreview] = useState(null);
   const [confirmAsk, setConfirmAsk] = useState(null); // 删除确认（可勾选删除本地文件）
   const [mergeAsk, setMergeAsk] = useState(false);    // 合并格式选择
+  const [batchMergeAsk, setBatchMergeAsk] = useState(false); // 批量按剧目合并弹窗
+  const [batchMergeIds, setBatchMergeIds] = useState(() => new Set());
+  const [batchMergeDeleteSources, setBatchMergeDeleteSources] = useState(false);
+  const [batchMergeDanmaku, setBatchMergeDanmaku] = useState(false);
+  const [batchMergeError, setBatchMergeError] = useState('');
+  const [batchMergeState, setBatchMergeState] = useState(null);
   const [page, setPage] = useState(1);
   const [seriesFilter, setSeriesFilter] = useState('');
+  const [qualityFilter, setQualityFilter] = useState('');
   const [orderVersion, setOrderVersion] = useState(0);
   const [loadError, setLoadError] = useState('');
+  const [deleteError, setDeleteError] = useState(null);
   const [cooldownNow, setCooldownNow] = useState(() => Date.now());
   const [downloadCodec, setDownloadCodec] = useState('h264');
   const [lastUnifiedCodec, setLastUnifiedCodec] = useState('h264');
@@ -98,8 +123,10 @@ function DownloadManager({ onNavigate, active = true }) {
   const [downloadEncoder, setDownloadEncoder] = useState('auto');
   const [lastGpuEncoder, setLastGpuEncoder] = useState('auto');
   const [encoderSaving, setEncoderSaving] = useState(false);
+  const [liveProgress, setLiveProgress] = useState({});
   const toastTimerRef = useRef(null);
   const moreActionsRef = useRef(null);
+  const deletingRef = useRef(false);
   const mergeRequestRef = useRef(false);
   const mergeDialogGenerationRef = useRef(0);
   const activeRef = useRef(active);
@@ -210,6 +237,7 @@ function DownloadManager({ onNavigate, active = true }) {
       if (!Array.isArray(list)) throw new Error('下载任务读取失败，请重试');
       for (const task of list) if (task.status === 'completed' && task.hongguoInfo?.series_id) downloadedSeries.current.add(String(task.hongguoInfo.series_id));
       setTasks(list);
+      setLiveProgress({});
       setOrderVersion(value => value + 1);
       const ids = new Set(list.map(task => task.id));
       setSelected(previous => new Set([...previous].filter(id => ids.has(id))));
@@ -276,7 +304,7 @@ function DownloadManager({ onNavigate, active = true }) {
   const showToast = useCallback((text, type = 'success') => {
     setToast({ text, type });
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = setTimeout(() => setToast(null), 3200);
+    toastTimerRef.current = setTimeout(() => setToast(null), type === 'error' ? 6000 : 3200);
   }, []);
 
   useEffect(() => () => {
@@ -296,25 +324,62 @@ function DownloadManager({ onNavigate, active = true }) {
     loadSeriesList();
     loadMergeTasks();
     const patches = new Map();
+    const progressOnlyPatches = new Map();
+    const clearLiveIds = new Set();
     let batchTimer = null, fullRefresh = false, reorder = false, seriesDirty = false, queueDirty = false;
     const schedule = () => {
       if (batchTimer !== null) return;
       batchTimer = setTimeout(() => {
         batchTimer = null;
         if (fullRefresh) refresh();
-        else if (patches.size) {
-          const updates = new Map(patches);
-          setTasks(previous => previous.map(task => updates.has(task.id) ? { ...task, ...updates.get(task.id) } : task));
-          if (reorder) setOrderVersion(value => value + 1);
+        else {
+          if (patches.size) {
+            const updates = new Map(patches);
+            setTasks(previous => previous.map(task => updates.has(task.id) ? { ...task, ...updates.get(task.id) } : task));
+            if (reorder) setOrderVersion(value => value + 1);
+          }
+          if (progressOnlyPatches.size || clearLiveIds.size) {
+            const liveUpdates = new Map(progressOnlyPatches);
+            const clears = new Set(clearLiveIds);
+            setLiveProgress(previous => {
+              let changed = false;
+              const next = { ...previous };
+              for (const id of clears) {
+                if (Object.hasOwn(next, id)) {
+                  delete next[id];
+                  changed = true;
+                }
+              }
+              for (const [id, patch] of liveUpdates.entries()) {
+                next[id] = { ...(next[id] || {}), ...patch };
+                changed = true;
+              }
+              return changed ? next : previous;
+            });
+          }
         }
         if (seriesDirty) loadSeriesList(false);
         if (queueDirty) loadQueue();
         patches.clear();
+        progressOnlyPatches.clear();
+        clearLiveIds.clear();
         fullRefresh = reorder = seriesDirty = queueDirty = false;
       }, 200);
     };
     const patchTask = (data, status, affectsOrder = false) => {
       if (!data?.id) return;
+      if (status === 'downloading') {
+        const current = taskIndex.current.get(data.id);
+        const sameQuality = !Object.prototype.hasOwnProperty.call(data, 'actualQuality')
+          || data.actualQuality === current?.actualQuality;
+        if (current?.status === 'downloading' && sameQuality && !affectsOrder) {
+          progressOnlyPatches.set(data.id, { ...progressOnlyPatches.get(data.id), ...data });
+          schedule();
+          return;
+        }
+      }
+      clearLiveIds.add(data.id);
+      progressOnlyPatches.delete(data.id);
       patches.set(data.id, { ...patches.get(data.id), ...data, status });
       reorder ||= affectsOrder || taskIndex.current.get(data.id)?.status !== status;
       schedule();
@@ -347,8 +412,12 @@ function DownloadManager({ onNavigate, active = true }) {
       window.electronAPI.onDownloadStopped((data) => {
         patchTask(data, 'stopped', true);
       }),
-      window.electronAPI.onDownloadQueueChanged(() => {
-        fullRefresh = queueDirty = seriesDirty = true;
+      window.electronAPI.onDownloadQueueChanged((payload) => {
+        if (payload?.queueOnly === true) {
+          queueDirty = true;
+        } else {
+          fullRefresh = queueDirty = seriesDirty = true;
+        }
         schedule();
       }),
       window.electronAPI.onMergeTaskAdded(() => loadMergeTasks()),
@@ -379,7 +448,19 @@ function DownloadManager({ onNavigate, active = true }) {
         loadMergeTasks();
         showToast('合并失败：' + (data.error || '未知错误'), 'error');
       }),
+      ...(window.electronAPI.onMergeBatchProgress ? [window.electronAPI.onMergeBatchProgress((data) => {
+        setBatchMergeState(data);
+        if (!data?.running && data?.total > 0) {
+          loadMergeTasks();
+          loadSeriesList();
+          showToast(data.cancelled
+            ? `批量合并已取消（已完成 ${data.succeeded}/${data.total} 部）`
+            : `批量合并结束：成功 ${data.succeeded} 部${data.failed ? `，失败 ${data.failed} 部` : ''}`,
+            data.failed > 0 && !data.cancelled ? 'error' : 'success');
+        }
+      })] : []),
     ];
+    window.electronAPI.getMergeBatchStatus?.().then(st => { if (st) setBatchMergeState(st); }).catch(() => {});
     let polling = false;
     const timer = setInterval(async () => {
       if (polling || verifying) return;
@@ -410,6 +491,34 @@ function DownloadManager({ onNavigate, active = true }) {
   const clearSelection = () => setSelected(new Set());
   const fmtSize = fmtBytes;
 
+  const runDeleteTasks = async (ids, deleteFiles) => {
+    const targetIds = (ids || []).filter(Boolean);
+    if (deletingRef.current || !targetIds.length) return;
+    deletingRef.current = true;
+    try {
+      const res = await window.electronAPI.deleteTasksWithFiles(targetIds, deleteFiles);
+      await Promise.all([refresh(), loadSeriesList()]);
+      if (!res?.success) {
+        const progress = Number.isFinite(res?.count) && Number.isFinite(res?.freed)
+          ? `已移除 ${res.count} 个任务记录，已释放 ${fmtSize(res.freed)}；` : '';
+        const message = progress + (res?.error || '删除失败，请重试');
+        setDeleteError({ message, ids: targetIds, canKeepFiles: Boolean(deleteFiles) });
+        showToast(message, 'error');
+        return;
+      }
+      setDeleteError(null);
+      showToast(deleteFiles
+        ? `已删除 ${res.count} 个任务，释放 ${fmtSize(res.freed)}`
+        : `已删除 ${res.count} 个任务记录（本地文件已保留）`);
+    } catch (error) {
+      const message = error.message || '删除失败，请重试';
+      setDeleteError({ message, ids: targetIds, canKeepFiles: Boolean(deleteFiles) });
+      showToast(message, 'error');
+    } finally {
+      deletingRef.current = false;
+    }
+  };
+
   /** 弹删除确认：默认只删记录，可勾选同时删除本地文件 */
   const askDelete = (list, label) => {
     const items = (list || []).filter(Boolean);
@@ -423,19 +532,7 @@ function DownloadManager({ onNavigate, active = true }) {
       withFile,
       estBytes,
       onOk: async (deleteFiles) => {
-        try {
-          const ids = items.map((t) => t.id);
-          const res = await window.electronAPI.deleteTasksWithFiles(ids, deleteFiles);
-          await Promise.all([refresh(), loadSeriesList()]);
-          if (!res?.success) {
-            const progress = Number.isFinite(res?.count) && Number.isFinite(res?.freed)
-              ? `已移除 ${res.count} 个任务记录，已释放 ${fmtSize(res.freed)}；` : '';
-            throw new Error(progress + (res?.error || '删除失败，请重试'));
-          }
-          showToast(deleteFiles
-            ? `已删除 ${res.count} 个任务，释放 ${fmtSize(res.freed)}`
-            : `已删除 ${res.count} 个任务记录（本地文件已保留）`);
-        } catch (error) { showToast(error.message || '删除失败，请重试', 'error'); }
+        await runDeleteTasks(items.map((t) => t.id), deleteFiles);
       },
     });
   };
@@ -525,6 +622,77 @@ function DownloadManager({ onNavigate, active = true }) {
     } finally {
       mergeRequestRef.current = false;
       setMerging(false);
+    }
+  };
+
+  const openBatchMergeDialog = async () => {
+    setBatchMergeError('');
+    setBatchMergeDeleteSources(false);
+    setBatchMergeDanmaku(false);
+    await loadSeriesList();
+    setBatchMergeIds(new Set(seriesList.map(s => String(s.series_id))));
+    setBatchMergeAsk(true);
+  };
+
+  const closeBatchMergeDialog = (force = false) => {
+    if (merging && !force) return;
+    setBatchMergeError('');
+    setBatchMergeAsk(false);
+  };
+
+  const toggleBatchMergeSeries = (sid) => {
+    setBatchMergeIds(prev => {
+      const next = new Set(prev);
+      if (next.has(sid)) next.delete(sid);
+      else next.add(sid);
+      return next;
+    });
+  };
+
+  const doBatchMerge = async (compatible, require1080 = false) => {
+    if (mergeRequestRef.current) return;
+    const pickedIds = seriesList.map(s => String(s.series_id)).filter(id => batchMergeIds.has(id));
+    if (!pickedIds.length) {
+      setBatchMergeError('请至少选择一部短剧');
+      return;
+    }
+    if (!window.electronAPI.mergeSeriesBatch) {
+      setBatchMergeError('当前环境不支持批量合并');
+      return;
+    }
+    mergeRequestRef.current = true;
+    setMerging(true);
+    setBatchMergeError('');
+    try {
+      const options = {
+        compatible,
+        ...(require1080 ? { require1080: true } : {}),
+        ...(batchMergeDeleteSources ? { deleteSources: true } : {}),
+        ...(batchMergeDanmaku ? { mergeDanmaku: true } : {}),
+      };
+      const res = await window.electronAPI.mergeSeriesBatch(pickedIds, options);
+      if (!res?.success) {
+        setBatchMergeError(res?.error || '批量合并启动失败');
+        return;
+      }
+      closeBatchMergeDialog(true);
+      await loadMergeTasks();
+      showToast(`已开始按剧目批量合并，共 ${res.total} 部短剧将依次生成独立视频` + (batchMergeDeleteSources ? '；成功后删除已合并分集' : ''));
+    } catch (e) {
+      setBatchMergeError('批量合并异常: ' + e.message);
+    } finally {
+      mergeRequestRef.current = false;
+      setMerging(false);
+    }
+  };
+
+  const cancelBatchMerge = async () => {
+    try {
+      const res = await window.electronAPI.cancelMergeBatch?.();
+      if (!res?.success) throw new Error(res?.error || '取消批量合并失败');
+      showToast('已发送取消请求，正在停止批量合并队列。');
+    } catch (error) {
+      showToast(error.message || '取消批量合并失败', 'error');
     }
   };
 
@@ -620,21 +788,54 @@ function DownloadManager({ onNavigate, active = true }) {
       a.label.localeCompare(b.label, 'zh-CN', { numeric:true }));
   }, [tasks]);
   const activeFilter = seriesOptions.some(option => option.key === seriesFilter) ? seriesFilter : '';
-  const scopedTasks = useMemo(() => activeFilter
+  const seriesScopedTasks = useMemo(() => activeFilter
     ? tasks.filter(task => seriesKey(task) === activeFilter) : tasks, [tasks, activeFilter]);
-  const scopedIds = useMemo(() => activeFilter
+  const resolutionOptions = useMemo(() => {
+    const groups = new Map();
+    for (const task of seriesScopedTasks) {
+      const px = taskResolutionPixels(task);
+      const key = px > 0 ? `${px}p` : UNKNOWN_RESOLUTION_KEY;
+      const group = groups.get(key) || { key, px, count: 0 };
+      group.count++;
+      groups.set(key, group);
+    }
+    return [...groups.values()].sort((a, b) => {
+      if (a.px === b.px) return 0;
+      if (a.px === 0) return 1;
+      if (b.px === 0) return -1;
+      return b.px - a.px;
+    });
+  }, [seriesScopedTasks]);
+  const hasKnownResolution = useMemo(
+    () => resolutionOptions.some(option => option.key !== UNKNOWN_RESOLUTION_KEY),
+    [resolutionOptions],
+  );
+  const activeQualityFilter = hasKnownResolution && resolutionOptions.some(option => option.key === qualityFilter)
+    ? qualityFilter : '';
+  const scopedTasks = useMemo(() => activeQualityFilter
+    ? seriesScopedTasks.filter(task => taskResolutionKey(task) === activeQualityFilter)
+    : seriesScopedTasks, [seriesScopedTasks, activeQualityFilter]);
+  const scopedIds = useMemo(() => (activeFilter || activeQualityFilter)
     ? sortedIds.filter(id => {
       const task = taskById.get(id);
-      return !!task && seriesKey(task) === activeFilter;
+      if (!task) return false;
+      if (activeFilter && seriesKey(task) !== activeFilter) return false;
+      if (activeQualityFilter && taskResolutionKey(task) !== activeQualityFilter) return false;
+      return true;
     }) : sortedIds,
-  [sortedIds, taskById, activeFilter]);
+  [sortedIds, taskById, activeFilter, activeQualityFilter]);
   const allSelected = scopedTasks.length > 0 && scopedTasks.every(task => selected.has(task.id));
   const selectAll = () => setSelected(new Set(scopedTasks.map(task => task.id)));
   const pageCount = Math.max(1, Math.ceil(scopedIds.length / PAGE_SIZE));
   const currentPage = Math.min(page, pageCount);
   const visibleTasks = useMemo(
-    () => scopedIds.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE).map(id => taskById.get(id)).filter(Boolean),
-    [scopedIds, currentPage, taskById],
+    () => scopedIds.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE).map(id => {
+      const task = taskById.get(id);
+      if (!task) return null;
+      const live = liveProgress[id];
+      return live ? { ...task, ...live } : task;
+    }).filter(Boolean),
+    [scopedIds, currentPage, taskById, liveProgress],
   );
 
   const { activeCount, completedCount, retryingCount, failedTasks } = useMemo(() => {
@@ -809,10 +1010,21 @@ function DownloadManager({ onNavigate, active = true }) {
                 </option>
               ))}
             </select>
-            <button className="btn btn-outline" onClick={openMergeDialog} disabled={merging} title={t("把该剧已下载的分集合并成单个 mp4")}>
+            <button className="btn btn-outline" onClick={openMergeDialog} disabled={merging || batchMergeState?.running} title={t("把该剧已下载的分集合并成单个 mp4")}>
               <Layers size={15} />
               {t(merging ? '合并中...' : '合并整部剧')}
             </button>
+            {window.electronAPI.mergeSeriesBatch && (
+              <button
+                className="btn btn-outline"
+                onClick={openBatchMergeDialog}
+                disabled={merging || batchMergeState?.running}
+                title={t("一键扫描所有已下载短剧，按剧目自动分组分别合并成独立 mp4")}
+              >
+                <Layers size={15} />
+                {t("批量合并 ({0} 部)", [seriesList.length])}
+              </button>
+            )}
           </div>
         )}
         {onNavigate && (
@@ -821,7 +1033,29 @@ function DownloadManager({ onNavigate, active = true }) {
         )}
       </div>
 
-      {seriesList.length > 0 && <p className="settings-hint dm-merge-hint">{t("选择剧名后点“合并整部剧”，导出该剧全部已下载分集，无需勾选任务。")}</p>}
+      {seriesList.length > 0 && <p className="settings-hint dm-merge-hint">{t("选择剧名后点“合并整部剧”导出单部，或点“批量合并”按剧目自动分组逐部生成独立视频，无需勾选任务。")}</p>}
+
+      {batchMergeState?.running && (
+        <div className="merge-card merge-running merge-batch-banner" role="status">
+          <Layers size={16} />
+          <div className="merge-body">
+            <div className="merge-title">
+              {t("批量按剧目合并进行中：{0} / {1} 部", [batchMergeState.done, batchMergeState.total])}
+              {batchMergeState.currentSeriesTitle ? ` · ${t("当前")}《${batchMergeState.currentSeriesTitle}》` : ''}
+            </div>
+            <div className="merge-sub">
+              {t("成功 {0} 部", [batchMergeState.succeeded])}
+              {batchMergeState.failed > 0 ? ` · ${t("失败 {0} 部", [batchMergeState.failed])}` : ''}
+              {batchMergeState.cancelled ? ` · ${t("正在取消剩余队列…")}` : ` · ${t("各剧目将依次生成独立视频")}`}
+            </div>
+          </div>
+          <div className="merge-actions">
+            <button className="btn btn-outline btn-sm" disabled={batchMergeState.cancelled} onClick={cancelBatchMerge}>
+              {t(batchMergeState.cancelled ? '正在取消…' : '取消批量合并')}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* 合并任务 */}
       {mergeTasks.length > 0 && (
@@ -913,31 +1147,74 @@ function DownloadManager({ onNavigate, active = true }) {
       )}
 
       {loadError && <div className="alert alert-error" role="alert">{t(loadError)}<button className="btn btn-outline btn-sm" onClick={() => refresh(true)}>{t("重新加载")}</button></div>}
-      {seriesOptions.length > 1 && (
-        <div className="dm-series-filter">
-          <label htmlFor="dm-series-select">{t("按剧集查看")}</label>
-          <select id="dm-series-select" className="input-field dm-series-select" value={activeFilter}
-            onChange={(event) => {
-              setSeriesFilter(event.target.value);
-              setSelected(new Set());
-              setPage(1);
-            }}
-            title={t("选择一部剧后，列表、统计和批量重试只作用于该剧；不选则作用于全部")}>
-            <option value="">{t("全部剧集（{0} 项）", [tasks.length])}</option>
-            {seriesOptions.map(option => (
-              <option key={option.key} value={option.key}>
-                {option.label} · {option.count}{option.waiting ? ` · ${t('等待重试')} ${option.waiting}` : ''}{option.failed ? ` · ${t('待重试')} ${option.failed}` : ''}
-              </option>
-            ))}
-          </select>
+      {deleteError && (
+        <div className="alert alert-error dm-delete-alert" role="alert">
+          <span>{t(deleteError.message)}</span>
+          <div className="dm-delete-alert-actions">
+            {deleteError.canKeepFiles && deleteError.ids.some(id => taskById.has(id)) && (
+              <button
+                className="btn btn-outline btn-sm"
+                onClick={() => runDeleteTasks(deleteError.ids.filter(id => taskById.has(id)), false)}
+              >
+                {t("仅删除记录")}
+              </button>
+            )}
+            <button className="btn btn-outline btn-sm" onClick={() => setDeleteError(null)}>
+              {t("关闭提示")}
+            </button>
+          </div>
+        </div>
+      )}
+      {(seriesOptions.length > 1 || hasKnownResolution) && (
+        <div className="dm-filters">
+          {seriesOptions.length > 1 && (
+            <div className="dm-series-filter">
+              <label htmlFor="dm-series-select">{t("按剧集查看")}</label>
+              <select id="dm-series-select" className="input-field dm-series-select" value={activeFilter}
+                onChange={(event) => {
+                  setSeriesFilter(event.target.value);
+                  setSelected(new Set());
+                  setPage(1);
+                }}
+                title={t("选择一部剧后，列表、统计和批量重试只作用于该剧；不选则作用于全部")}>
+                <option value="">{t("全部剧集（{0} 项）", [tasks.length])}</option>
+                {seriesOptions.map(option => (
+                  <option key={option.key} value={option.key}>
+                    {option.label} · {option.count}{option.waiting ? ` · ${t('等待重试')} ${option.waiting}` : ''}{option.failed ? ` · ${t('待重试')} ${option.failed}` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+          {hasKnownResolution && (
+            <div className="dm-series-filter dm-quality-filter">
+              <label htmlFor="dm-quality-select">{t("按分辨率查看")}</label>
+              <select id="dm-quality-select" className="input-field dm-quality-select" value={activeQualityFilter}
+                onChange={(event) => {
+                  setQualityFilter(event.target.value);
+                  setSelected(new Set());
+                  setPage(1);
+                }}
+                title={t("选择分辨率后，列表、统计和批量操作只作用于该分辨率；不选则作用于全部")}>
+                <option value="">{t("全部分辨率（{0} 项）", [seriesScopedTasks.length])}</option>
+                {resolutionOptions.map(option => (
+                  <option key={option.key} value={option.key}>
+                    {option.key === UNKNOWN_RESOLUTION_KEY ? t("未记录分辨率") : formatResolutionTag(option.key)} · {option.count}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
         </div>
       )}
       {scopedTasks.length > 0 && <div className="dm-pagination">
         <div className="dm-selection-summary">
           <button className="btn btn-outline btn-sm" onClick={allSelected ? clearSelection : selectAll}
-            title={activeFilter
-              ? t(allSelected ? '取消当前剧的分页选择' : '选中当前剧 {0} 项，包含其他分页', [scopedTasks.length])
-              : t(allSelected ? '取消所有分页中的选择' : '选中全部 {0} 项，包含其他分页', [scopedTasks.length])}>
+            title={activeQualityFilter
+              ? t(allSelected ? '取消当前筛选的分页选择' : '选中当前筛选的 {0} 项，包含其他分页', [scopedTasks.length])
+              : activeFilter
+                ? t(allSelected ? '取消当前剧的分页选择' : '选中当前剧 {0} 项，包含其他分页', [scopedTasks.length])
+                : t(allSelected ? '取消所有分页中的选择' : '选中全部 {0} 项，包含其他分页', [scopedTasks.length])}>
             <CheckSquare size={15} />{t(allSelected ? '取消全选' : '全选')}
           </button>
           <button className="btn btn-outline btn-sm" onClick={deleteSelected} disabled={selected.size === 0}
@@ -968,6 +1245,8 @@ function DownloadManager({ onNavigate, active = true }) {
             const canStop = task.status === 'downloading' || task.status === 'pending' || waitingRetry;
             const canRetry = task.status === 'failed' || task.status === 'stopped';
             const pct = task.progress || 0;
+            const resolutionPx = taskResolutionPixels(task);
+            const resolutionLabel = resolutionPx > 0 ? `${resolutionPx}P` : '';
             return (
               <div key={task.id} className={`dm-task ${isSel ? 'selected' : ''}`} onClick={() => toggleSelect(task.id)}>
                 <input className="dm-task-select" type="checkbox" aria-label={t(`选择 ${task.title || task.filename}`)} checked={isSel} onClick={(e) => e.stopPropagation()} onChange={() => toggleSelect(task.id)} />
@@ -982,6 +1261,14 @@ function DownloadManager({ onNavigate, active = true }) {
                   <div className="dm-task-title">{(task.title || task.filename)}</div>
                   <div className="dm-task-meta">
                     <span className={`status-tag status-${waitingRetry ? 'pending' : task.status}`}>{t(waitingRetry ? '等待重试' : STATUS_TEXT[task.status] || task.status)}</span>
+                    {resolutionLabel && (
+                      <span
+                        className={`dm-quality-tag${resolutionPx >= 1080 ? ' is-hd' : resolutionPx <= 540 ? ' is-low' : ' is-mid'}`}
+                        title={t("实测分辨率：{0}", [resolutionLabel])}
+                      >
+                        {resolutionLabel}
+                      </span>
+                    )}
                     {waitingRetry && <span className="dm-size">{t("自动重试 ")}{t(task.sourceRetries)}/{t(task.sourceRetryLimit || 3)} · {t(new Date(task.retryAt).toLocaleTimeString(getLanguage(), { hour12: false }))}{t(" 后排队")}</span>}
                     {task.status === 'downloading' && task.totalBytes > 0 && (
                       <span className="dm-size">{t(fmtBytes(task.receivedBytes))} / {t(fmtBytes(task.totalBytes))}</span>
@@ -1100,6 +1387,49 @@ function DownloadManager({ onNavigate, active = true }) {
               <button className="btn btn-outline" onClick={() => closeMergeDialog()} disabled={merging}>{t("取消")}</button>
               <button className="btn btn-outline" onClick={() => doMerge(true)} disabled={merging}>{t("兼容合并（H.264）")}</button>
               <button className="btn btn-primary" onClick={() => doMerge(false)} disabled={merging}>{t("智能快速合并")}</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 批量按剧目合并弹窗 */}
+      {batchMergeAsk && (
+        <div className="player-confirm-mask" onClick={() => closeBatchMergeDialog()}>
+          <div className="player-confirm" role="dialog" aria-modal="true" aria-label={t('批量按剧目合并')} tabIndex={-1} onClick={(e) => e.stopPropagation()}>
+            <div className="player-confirm-title" style={{ color: 'var(--accent)' }}>
+              <Layers size={17} />{t("批量按剧目合并")}</div>
+            <div className="player-confirm-msg">
+              <p>{t("自动按剧目分组，依次将每部已选短剧的已下载分集合并为一个独立 mp4（共已选 {0} / {1} 部）。", [batchMergeIds.size, seriesList.length])}</p>
+              <div className="batch-merge-pick-bar">
+                <button type="button" className="btn-chip" onClick={() => setBatchMergeIds(new Set(seriesList.map(s => String(s.series_id))))}>{t("全选")}</button>
+                <button type="button" className="btn-chip" onClick={() => setBatchMergeIds(new Set())}>{t("清空")}</button>
+              </div>
+              <div className="batch-merge-series-list">
+                {seriesList.map(s => {
+                  const sid = String(s.series_id);
+                  return (
+                    <label key={sid} className="dm-confirm-check batch-merge-series-item">
+                      <input type="checkbox" checked={batchMergeIds.has(sid)} onChange={() => toggleBatchMergeSeries(sid)} />
+                      <span>{s.series_title}</span>
+                    </label>
+                  );
+                })}
+              </div>
+              <label className="dm-confirm-check">
+                <input type="checkbox" checked={batchMergeDeleteSources} onChange={event => setBatchMergeDeleteSources(event.target.checked)} />
+                <span>{t("每部合并成功后删除对应已合并分集")}</span>
+              </label>
+              <label className="dm-confirm-check">
+                <input type="checkbox" checked={batchMergeDanmaku} onChange={event => setBatchMergeDanmaku(event.target.checked)} />
+                <span>{t("同时合并弹幕文件（.danmaku.json，无弹幕剧目自动跳过）")}</span>
+              </label>
+              {batchMergeError && <p className="alert-error" role="alert">{t(batchMergeError)}</p>}
+            </div>
+            <div className="player-confirm-foot">
+              <button className="btn btn-outline" onClick={() => doBatchMerge(false, true)} disabled={merging || batchMergeIds.size === 0}>{t("高质量分辨率合并")}</button>
+              <button className="btn btn-outline" onClick={() => closeBatchMergeDialog()} disabled={merging}>{t("取消")}</button>
+              <button className="btn btn-outline" onClick={() => doBatchMerge(true)} disabled={merging || batchMergeIds.size === 0}>{t("兼容合并（H.264）")}</button>
+              <button className="btn btn-primary" onClick={() => doBatchMerge(false)} disabled={merging || batchMergeIds.size === 0}>{t("智能快速合并")}</button>
             </div>
           </div>
         </div>

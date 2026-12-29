@@ -421,6 +421,30 @@ function load(fetchPlayUrlSingle, overrides = {}) {
     await sleep(20);
     assert.equal(h.context.isFileInUse(file), false);
   });
+  await check('recovery: open-ended local Range serves complete tail and releases localFileReaders on end or cancel', async () => {
+    const h = hload(async () => ({})), file = path.join(root, 'local-large-range.mp4');
+    const total = 3 * 1024 * 1024;
+    fs.writeFileSync(file, Buffer.alloc(total));
+    const url = h.context.localPlayUrl(file, () => true);
+    const full = await h.protocols['hongguo-local'](new Request(url, { headers: { range: 'bytes=0-' } }));
+    assert.equal(full.status, 206);
+    assert.equal(full.headers.get('content-range'), `bytes 0-${total - 1}/${total}`);
+    assert.equal(full.headers.get('content-length'), String(total));
+    const body = await full.arrayBuffer();
+    assert.equal(body.byteLength, total);
+    await sleep(20);
+    assert.equal(h.context.isFileInUse(file), false);
+
+    const offset = 1024 * 1024;
+    const seek = await h.protocols['hongguo-local'](new Request(url, { headers: { range: `bytes=${offset}-` } }));
+    assert.equal(seek.status, 206);
+    assert.equal(seek.headers.get('content-range'), `bytes ${offset}-${total - 1}/${total}`);
+    assert.equal(seek.headers.get('content-length'), String(total - offset));
+    assert.equal(h.context.isFileInUse(file), true);
+    await seek.body.cancel();
+    await sleep(20);
+    assert.equal(h.context.isFileInUse(file), false);
+  });
   await check('recovery: cancelling local reads during seek never closes an already closed stream', async () => {
     const h = hload(async () => ({})), file = path.join(root, 'local-cancel.mp4');
     fs.writeFileSync(file, Buffer.alloc(1024 * 1024));

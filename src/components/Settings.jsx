@@ -19,7 +19,43 @@ import StealthWakeRegion from './StealthWakeRegion.jsx';
 import CustomSources from './CustomSources';
 import BuiltinSources from './BuiltinSources';
 import AnnouncementSettings from './AnnouncementSettings';
-import { Settings, Folder, Check, Globe, X, RefreshCw, AlertCircle } from './icons';
+import { Settings, Folder, Check, Globe, X, RefreshCw, AlertCircle, Trash2 } from './icons';
+
+const CACHE_CATEGORY_META = [
+  { id: 'browser', label: '浏览器与界面缓存', desc: 'Cache、Code Cache、GPUCache 等目录' },
+  { id: 'compat', label: '播放兼容转码缓存', desc: 'compat-cache 转码视频缓存' },
+  { id: 'online', label: '在线播放临时缓存', desc: '在线播放预缓存与流媒体临时缓存' },
+];
+
+function formatCacheBytes(bytes) {
+  const n = Math.max(0, Number(bytes) || 0);
+  if (n < 1024) return `${Math.round(n)} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let value = n / 1024;
+  let i = 0;
+  while (value >= 1024 && i < units.length - 1) {
+    value /= 1024;
+    i += 1;
+  }
+  return `${value >= 100 ? value.toFixed(0) : value.toFixed(value >= 10 ? 1 : 2)} ${units[i]}`;
+}
+
+function normalizeCacheStatus(res) {
+  const incoming = Array.isArray(res?.categories) ? res.categories : [];
+  const categories = CACHE_CATEGORY_META.map(meta => {
+    const found = incoming.find(item => item && item.id === meta.id);
+    return {
+      id: meta.id,
+      bytes: Math.max(0, Number(found?.bytes) || 0),
+      files: Math.max(0, Number(found?.files) || 0),
+    };
+  });
+  const computedTotal = categories.reduce((sum, item) => sum + item.bytes, 0);
+  const totalBytes = Number.isFinite(Number(res?.totalBytes)) ? Math.max(0, Number(res.totalBytes)) : computedTotal;
+  const computedFiles = categories.reduce((sum, item) => sum + item.files, 0);
+  const totalFiles = Number.isFinite(Number(res?.totalFiles)) ? Math.max(0, Number(res.totalFiles)) : computedFiles;
+  return { totalBytes, totalFiles, categories };
+}
 
 
 const FORMAT_PRESETS = [
@@ -112,6 +148,7 @@ function SettingsPage({ active = true, preview = false, appInfo = null, wakeRegi
     download_allow_lower_quality: true,
     fast_conversion: false,
     max_concurrent_transcode: 1,
+    app_update_concurrency: 4,
     picture_in_picture_mode: 'custom',
     lights_off_mode: false,
     pure_watch_mode: false,
@@ -134,6 +171,69 @@ function SettingsPage({ active = true, preview = false, appInfo = null, wakeRegi
   const [hwDetectResult, setHwDetectResult] = useState(null);
   const [hwDetectError, setHwDetectError] = useState('');
   const [lastGpuEncoder, setLastGpuEncoder] = useState('auto');
+  const [cacheStatus, setCacheStatus] = useState(() => normalizeCacheStatus(null));
+  const [cacheLoading, setCacheLoading] = useState(false);
+  const [cacheClearing, setCacheClearing] = useState('');
+  const [cacheNotice, setCacheNotice] = useState('');
+  const [cacheError, setCacheError] = useState('');
+  const cacheRequestVersion = useRef(0);
+
+  const loadCacheStatus = async () => {
+    if (typeof window.electronAPI?.appCacheStatus !== 'function') return;
+    const version = ++cacheRequestVersion.current;
+    setCacheLoading(true);
+    setCacheError('');
+    try {
+      const res = await window.electronAPI.appCacheStatus();
+      if (version !== cacheRequestVersion.current) return;
+      if (res && res.success === false) {
+        setCacheError(res.error || '缓存统计失败，请重试');
+        return;
+      }
+      setCacheStatus(normalizeCacheStatus(res));
+    } catch (error) {
+      if (version === cacheRequestVersion.current) {
+        setCacheError(error?.message || '缓存统计失败，请重试');
+      }
+    } finally {
+      if (version === cacheRequestVersion.current) setCacheLoading(false);
+    }
+  };
+
+  const handleClearCache = async (target = 'all') => {
+    if (cacheClearing || typeof window.electronAPI?.clearAppCache !== 'function') return;
+    const version = ++cacheRequestVersion.current;
+    setCacheClearing(target);
+    setCacheNotice('');
+    setCacheError('');
+    try {
+      const res = await window.electronAPI.clearAppCache(target);
+      if (version !== cacheRequestVersion.current) return;
+      if (res?.status) setCacheStatus(normalizeCacheStatus(res.status));
+      if (res && res.success === false) {
+        setCacheError(res.error || '缓存清理失败，请重试');
+        return;
+      }
+      const freed = Math.max(0, Number(res?.freed) || 0);
+      const remaining = Math.max(0, Number(res?.remainingBytes) || 0);
+      if (freed > 0 && remaining > 0) {
+        setCacheNotice(t('已清理缓存，释放 {0}；其余运行中缓存将在重启后释放', [formatCacheBytes(freed)]));
+      } else if (freed > 0) {
+        setCacheNotice(t('已清理缓存，释放 {0}', [formatCacheBytes(freed)]));
+      } else if (remaining > 0) {
+        setCacheNotice(t('当前缓存正在使用中，重启应用后将完全释放'));
+      } else {
+        setCacheNotice(t('暂无可清理的缓存'));
+      }
+      if (!res?.status) void loadCacheStatus();
+    } catch (error) {
+      if (version === cacheRequestVersion.current) {
+        setCacheError(error?.message || '缓存清理失败，请重试');
+      }
+    } finally {
+      if (version === cacheRequestVersion.current) setCacheClearing('');
+    }
+  };
 
   const saveDownloadEncoderNow = async (nextEncoder) => {
     if (!VALID_DOWNLOAD_ENCODERS.includes(nextEncoder) || instantSwitchPending.current.has('download_encoder')) return;
@@ -248,6 +348,7 @@ function SettingsPage({ active = true, preview = false, appInfo = null, wakeRegi
       return;
     }
     void refreshSettings();
+    void loadCacheStatus();
   }, [active]);
 
   const update = (key, value) => {
@@ -310,6 +411,41 @@ function SettingsPage({ active = true, preview = false, appInfo = null, wakeRegi
     } catch (error) {
       setSettings(prev => ({ ...prev, [key]: previous }));
       setSaveError(error.message || '设置保存失败，请重试');
+    } finally {
+      instantSwitchPending.current.delete(key);
+      setInstantSwitchSaving(prev => ({ ...prev, [key]: false }));
+    }
+  };
+
+  const saveInstantField = async (key, nextValue, fallbackError = '设置保存失败，请重试') => {
+    if (!settings || instantSwitchPending.current.has(key) || savingRef.current) return;
+    const previous = settings[key];
+    if (previous === nextValue) return;
+    instantSwitchPending.current.add(key);
+    editedKeys.current.delete(key);
+    setDirty(editedKeys.current.size > 0);
+    setSettings(prev => (prev ? { ...prev, [key]: nextValue } : prev));
+    setInstantSwitchSaving(prev => ({ ...prev, [key]: true }));
+    setSaveError('');
+    try {
+      const result = await window.electronAPI.saveSettings({ [key]: nextValue });
+      if (!result?.success) throw new Error(result?.error || fallbackError);
+      const fresh = withSettingsDefaults(await window.electronAPI.getSettings());
+      setSettings(prev => {
+        if (!prev) return fresh;
+        const merged = { ...fresh };
+        for (const editedKey of editedKeys.current) {
+          if (Object.hasOwn(prev, editedKey)) merged[editedKey] = prev[editedKey];
+        }
+        for (const pendingKey of instantSwitchPending.current) {
+          if (pendingKey !== key && Object.hasOwn(prev, pendingKey)) merged[pendingKey] = prev[pendingKey];
+        }
+        return merged;
+      });
+      window.dispatchEvent(new CustomEvent('hongguo-playback-settings', { detail: fresh }));
+    } catch (error) {
+      setSettings(prev => (prev ? { ...prev, [key]: previous } : prev));
+      setSaveError(error?.message || fallbackError);
     } finally {
       instantSwitchPending.current.delete(key);
       setInstantSwitchSaving(prev => ({ ...prev, [key]: false }));
@@ -418,7 +554,7 @@ function SettingsPage({ active = true, preview = false, appInfo = null, wakeRegi
     setSaveError('');
     try {
       // Submit only edited fields; the main process merges newer playback options.
-      const editable = ['root', 'name_format', 'download_quality', 'download_codec', 'download_encoder', 'download_metadata', 'cache_next_episode', 'compat_mode', 'background_compat_transcode', 'lights_off_mode', 'auto_delete_watched', 'show_danmaku_controls', 'max_concurrent', 'max_concurrent_transcode', 'proxy_enabled', 'proxy_mode', 'proxy_host', 'proxy_port', 'proxy_username', 'proxy_password', 'watch_updates_enabled', 'watch_sequels_enabled', 'watch_notifications_enabled', 'search_app_enabled', 'fast_cdn_host', 'app_updates_enabled'];
+      const editable = ['root', 'name_format', 'download_quality', 'download_codec', 'download_encoder', 'download_metadata', 'cache_next_episode', 'compat_mode', 'background_compat_transcode', 'lights_off_mode', 'auto_delete_watched', 'show_danmaku_controls', 'max_concurrent', 'max_concurrent_transcode', 'proxy_enabled', 'proxy_mode', 'proxy_host', 'proxy_port', 'proxy_username', 'proxy_password', 'watch_updates_enabled', 'watch_sequels_enabled', 'watch_notifications_enabled', 'search_app_enabled', 'fast_cdn_host', 'app_updates_enabled', 'app_update_concurrency'];
       const submitted = {};
       for (const key of editable) {
         if (!Object.hasOwn(next, key)) continue;
@@ -754,13 +890,14 @@ function SettingsPage({ active = true, preview = false, appInfo = null, wakeRegi
           <label className="settings-label" htmlFor="default-download-codec">{t("下载编码统一")}</label>
           <select id="default-download-codec" className="input-field select-field"
             value={['h264', 'hevc', 'auto'].includes(settings.download_codec) ? settings.download_codec : 'h264'}
+            disabled={instantSwitchSaving.download_codec}
             aria-describedby="default-download-codec-hint"
-            onChange={(event) => update('download_codec', event.target.value)}>
+            onChange={(event) => saveInstantField('download_codec', event.target.value, '编码设置保存失败')}>
             <option value="h264">{t("统一 H.264（推荐，支持全集无损合并与广泛兼容）")}</option>
             <option value="hevc">{t("统一 HEVC（H.265，体积更小，支持全集无损合并）")}</option>
             <option value="auto">{t("自动（保持片源原编码，不额外转码）")}</option>
           </select>
-          <p className="settings-hint" id="default-download-codec-hint">{t("默认统一为 H.264：优先直下目标编码片源，仅当个别分集编码不一致时自动本地补转，避免同剧混杂 H.264 与 HEVC 导致无法无损合并。Windows/Linux 内置组件默认仅含 H.264 编码器，如选「统一 HEVC」遇非 HEVC 片源需切换为统一 H.264 或关闭编码统一。")}</p>
+          <p className="settings-hint" id="default-download-codec-hint">{t("切换立即生效。默认统一为 H.264：优先直下目标编码片源，仅当个别分集编码不一致时自动本地补转，避免同剧混杂 H.264 与 HEVC 导致无法无损合并。Windows/Linux 内置组件默认仅含 H.264 编码器，如选「统一 HEVC」遇非 HEVC 片源需切换为统一 H.264 或关闭编码统一。")}</p>
         </div>
 
         {window.electronAPI.platform !== 'android' && (() => {
@@ -852,13 +989,14 @@ function SettingsPage({ active = true, preview = false, appInfo = null, wakeRegi
             className="input-field select-field"
             aria-label={t("最大并发下载数")}
             value={settings.max_concurrent || 3}
-            onChange={(e) => update('max_concurrent', parseInt(e.target.value, 10))}
+            disabled={instantSwitchSaving.max_concurrent}
+            onChange={(e) => saveInstantField('max_concurrent', parseInt(e.target.value, 10), '并发下载数保存失败')}
           >
             {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => (
               <option key={n} value={n}>{t(n)}{t(" 个同时下载")}</option>
             ))}
           </select>
-          <p className="settings-hint">{t("同时下载 ")}<b>{settings.max_concurrent || 3}</b>{t(" 集（保存后立即生效）。 并发越高越快，但可能触发接口限流，建议 3~5。")}</p>
+          <p className="settings-hint">{t("同时下载 ")}<b>{settings.max_concurrent || 3}</b>{t(" 集（切换立即生效）。并发越高越快，但可能触发接口限流，建议 3~5。")}</p>
         </div>
 
         <div className="settings-group">
@@ -868,13 +1006,14 @@ function SettingsPage({ active = true, preview = false, appInfo = null, wakeRegi
             className="input-field select-field"
             aria-label={t("最大并发编码数")}
             value={settings.max_concurrent_transcode || 1}
-            onChange={(e) => update('max_concurrent_transcode', parseInt(e.target.value, 10))}
+            disabled={instantSwitchSaving.max_concurrent_transcode}
+            onChange={(e) => saveInstantField('max_concurrent_transcode', parseInt(e.target.value, 10), '并发编码数保存失败')}
           >
             {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
               <option key={n} value={n}>{t(n)}{t(" 个同时编码")}</option>
             ))}
           </select>
-          <p className="settings-hint">{t("同时编码 ")}<b>{settings.max_concurrent_transcode || 1}</b>{t(" 个视频（保存后立即生效）。多核 CPU 可适当调高以加快下载编码统一速度，建议 1~4。")}</p>
+          <p className="settings-hint">{t("同时编码 ")}<b>{settings.max_concurrent_transcode || 1}</b>{t(" 个视频（切换立即生效）。多核 CPU 或显卡加速可适当调高以加快下载编码统一速度，建议 1~4；ByteVC2 片源因解码内存占用高固定单路转换。")}</p>
         </div>
 
 
@@ -897,6 +1036,67 @@ function SettingsPage({ active = true, preview = false, appInfo = null, wakeRegi
               : '设置、下载记录与界面数据保存在系统用户目录；更换电脑时可复制这个文件夹。')}</p>}
         </div>
 
+        <div className="settings-group">
+          <span className="settings-label">{t("缓存管理")}</span>
+          <div className="cache-summary-row">
+            <div className="cache-summary-main">
+              <span className="cache-summary-label">{t("当前缓存占用")}</span>
+              <strong className="cache-summary-size">{cacheLoading ? t("正在统计…") : formatCacheBytes(cacheStatus.totalBytes)}</strong>
+            </div>
+            <div className="cache-summary-actions">
+              <button
+                type="button"
+                className="btn btn-outline btn-sm"
+                disabled={cacheLoading || !!cacheClearing}
+                onClick={loadCacheStatus}
+              >
+                <RefreshCw size={14} className={cacheLoading ? 'spin' : ''} />
+                {t("刷新")}
+              </button>
+              <button
+                type="button"
+                className="btn btn-outline btn-sm"
+                disabled={cacheLoading || !!cacheClearing || cacheStatus.totalBytes === 0}
+                onClick={() => handleClearCache('all')}
+              >
+                <Trash2 size={14} />
+                {t(cacheClearing === 'all' ? '清理中…' : '清理全部缓存')}
+              </button>
+            </div>
+          </div>
+          <div className="cache-category-list">
+            {CACHE_CATEGORY_META.map(meta => {
+              const item = cacheStatus.categories.find(entry => entry.id === meta.id) || { id: meta.id, bytes: 0, files: 0 };
+              const clearingThis = cacheClearing === meta.id;
+              return (
+                <div className="cache-category-item" key={meta.id}>
+                  <div className="cache-category-info">
+                    <span className="cache-category-title">{t(meta.label)}</span>
+                    <span className="settings-hint">{t(meta.desc)}</span>
+                  </div>
+                  <div className="cache-category-meta">
+                    <span className="cache-category-size">
+                      {formatCacheBytes(item.bytes)}
+                      {item.files > 0 ? ` · ${t('{0} 个文件', [item.files])}` : ''}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-outline btn-sm"
+                      disabled={cacheLoading || !!cacheClearing || item.bytes === 0}
+                      onClick={() => handleClearCache(meta.id)}
+                    >
+                      {t(clearingThis ? '清理中…' : '清理')}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+          <p className="settings-hint">{t("清理缓存不会删除已下载视频、观看记录、账号登录态或软件设置；部分运行中的浏览器缓存文件将在重启后完全释放。")}</p>
+          {cacheNotice && <p className="settings-hint cache-status-ok" role="status">{cacheNotice}</p>}
+          {cacheError && <p className="alert alert-error" role="alert">{t(cacheError)}</p>}
+        </div>
+
         {preview ? <>
         <div className="settings-group">
           <span className="settings-label">{t("独立预览")}</span>
@@ -906,6 +1106,26 @@ function SettingsPage({ active = true, preview = false, appInfo = null, wakeRegi
         <div className="settings-group">
           <span className="settings-label">{t("检测更新")}</span>
           <label className="proxy-switch-row"><input type="checkbox" aria-label={t("自动检测更新")} checked={settings.app_updates_enabled !== false} onChange={event => update('app_updates_enabled', event.target.checked)} /><span className="proxy-switch-text">{t("自动检测更新")}<em>{t("启动时及运行期间每 6 小时检查正式新版。保存后生效；下载和重启安装都由你点击确认。")}</em></span></label>
+          <div className="update-concurrency-field">
+            <div className="update-concurrency-row">
+              <div className="update-concurrency-info">
+                <label className="update-concurrency-label" htmlFor="app-update-concurrency">{t("更新下载并发线程")}</label>
+                <span className="settings-hint">{t("应用内更新分块并发数（切换立即生效，默认 4 线程；不支持分块时自动回退单连接）。")}</span>
+              </div>
+              <select
+                id="app-update-concurrency"
+                className="input-field select-field update-concurrency-select"
+                aria-label={t("更新下载并发线程")}
+                value={settings.app_update_concurrency || 4}
+                disabled={instantSwitchSaving.app_update_concurrency}
+                onChange={(e) => saveInstantField('app_update_concurrency', parseInt(e.target.value, 10), '更新并发线程数保存失败')}
+              >
+                {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
+                  <option key={n} value={n}>{n === 1 ? t("1 线程（单连接）") : `${n}${t(" 线程并发")}`}</option>
+                ))}
+              </select>
+            </div>
+          </div>
           <button type="button" className="btn btn-outline" disabled={settings.app_updates_enabled === false} onClick={() => window.dispatchEvent(new CustomEvent('hongguo-check-app-update'))}><RefreshCw size={15} />{t("检查更新")}</button>
           <p className="settings-hint">{t("可重新打开已关闭的更新提醒、查看下载进度或安装已下载的新版。关闭检测后需重新开启并保存。")}</p>
         </div>
@@ -913,13 +1133,15 @@ function SettingsPage({ active = true, preview = false, appInfo = null, wakeRegi
 
         {!preview && <AnnouncementSettings />}
 
-        <div className="settings-footer">
-          {dirty && <span className="settings-hint" role="status">{t("有未保存的修改")}</span>}
-          <button className="btn btn-primary" onClick={save}>
-            {t(saving ? '正在保存…' : saved ? <><Check size={16} />{t(" 已保存")}</> : '保存设置')}
-          </button>
+        <div className={`settings-footer-bar${(dirty || saving || saved || (saveError && !proxyOpen)) ? ' is-sticky' : ''}`}>
+          <div className="settings-footer">
+            {dirty && <span className="settings-hint" role="status">{t("有未保存的修改")}</span>}
+            <button className="btn btn-primary" onClick={save}>
+              {t(saving ? '正在保存…' : saved ? <><Check size={16} />{t(" 已保存")}</> : '保存设置')}
+            </button>
+          </div>
+          {saveError && !proxyOpen && <p className="alert alert-error" role="alert">{t(saveError)}</p>}
         </div>
-        {saveError && !proxyOpen && <p className="alert alert-error" role="alert">{t(saveError)}</p>}
       </fieldset>
 
       {proxyOpen && proxyDraft && (

@@ -1,13 +1,22 @@
 import { DOWNLOAD_QUALITY_OPTIONS, normalizeSavedDownloadQuality, downloadQualityLabel } from './qualityModel.mjs';
-import { t, useLanguage } from '../i18n';
+import { t, translateMetric, useLanguage } from '../i18n';
 import React, { useState, useRef, useEffect } from 'react';
 import './HongguoDownload.css';
 import { Film, Download, CheckSquare, Square, RefreshCw, Folder, Link2, Search, Play, Pause, Check, X } from './icons';
 import SearchPanel from './SearchPanel';
 import SeasonSwitcher from './SeasonSwitcher';
+import SeriesQuickActions from './SeriesQuickActions';
 import useMediaSources from './useMediaSources';
 import { mediaSourceLabel } from './mediaSourcesModel.mjs';
 import { isSubmitKey, parseEpisodeRange } from './episodeRange';
+import {
+  formatRatingText,
+  formatRatingCountText,
+  formatHeatText,
+  formatFavoriteText,
+  formatPlayCountText,
+  mergeSeriesMetrics,
+} from './seriesMetrics.mjs';
 
 
 function HongguoDownload({ onNavigate, active = true }) {
@@ -53,14 +62,26 @@ function HongguoDownload({ onNavigate, active = true }) {
   useEffect(() => {
     setIntroExpanded(false);
     setPublicIntro(null);
-    if (!seriesData || seriesDescription || !/^\d{6,30}$/.test(String(seriesData.series_id))) return;
+    const hasMetrics = Boolean(
+      formatRatingText(seriesData?.rating)
+      && formatHeatText(seriesData)
+      && formatFavoriteText(seriesData?.favorite_count)
+      && formatPlayCountText(seriesData?.play_count)
+    );
+    if (!seriesData || (seriesDescription && hasMetrics) || !/^\d{6,30}$/.test(String(seriesData.series_id)) || typeof window.electronAPI?.getPublicDetails !== 'function') return;
     let cancelled = false;
     const seriesId = seriesData.series_id;
-    setPublicIntro({ seriesId, loading: true });
+    setPublicIntro({ seriesId, loading: !seriesDescription });
     Promise.resolve().then(() => window.electronAPI.getPublicDetails(seriesId)).then(data => {
       if (cancelled) return;
       const intro = data?.success && String(data.series_id) === String(seriesId) && typeof data.description === 'string' ? data.description.trim() : '';
-      setPublicIntro({ seriesId, description: intro, loading: false, failed: !data?.success });
+      setPublicIntro({
+        seriesId,
+        description: intro,
+        meta: data?.success && String(data.series_id) === String(seriesId) ? data : null,
+        loading: false,
+        failed: !data?.success,
+      });
     }).catch(() => {
       if (!cancelled) setPublicIntro({ seriesId, loading: false, failed: true });
     });
@@ -155,7 +176,8 @@ function HongguoDownload({ onNavigate, active = true }) {
   // 搜索选中一部剧后：复用既有的选集下载界面
   const handleSeriesFromSearch = async (data, viewDetails = false) => {
     if (searchVersion !== resolveRequest.current) return;
-    if (mobile && !viewDetails) {
+    const isUpcoming = data?.upcoming === true || !Array.isArray(data?.episodes) || data.episodes.length === 0;
+    if (mobile && !viewDetails && !isUpcoming) {
       if (playPending.current) return;
       const first = data.episodes.find(ep => !ep.locked);
       if (!first) throw new Error('来源尚未开放可播放集数');
@@ -173,8 +195,10 @@ function HongguoDownload({ onNavigate, active = true }) {
     setTab('input');
     setSeriesData(data);
     clearTextExport();
-    setSelectedVids(new Set(data.episodes.filter((ep) => !ep.locked).map((ep) => ep.vid)));
-    setSuccessMsg(`已选中《${data.series_title}》共 ${data.total} 集，可直接播放或提交下载`);
+    setSelectedVids(new Set((data.episodes || []).filter((ep) => !ep.locked).map((ep) => ep.vid)));
+    setSuccessMsg(isUpcoming
+      ? `《${data.series_title}》暂未上线，可先收藏、追更或预约`
+      : `已选中《${data.series_title}》共 ${data.total} 集，可直接播放或提交下载`);
     document.querySelector('.main-content:not([hidden])')?.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
@@ -548,7 +572,16 @@ function HongguoDownload({ onNavigate, active = true }) {
       )}
 
       {/* 剧集列表与选择控制 */}
-      {seriesData && (
+      {seriesData && (() => {
+        const displaySeries = publicIntro?.seriesId === seriesData.series_id && publicIntro?.meta
+          ? mergeSeriesMetrics(seriesData, publicIntro.meta)
+          : seriesData;
+        const ratingText = formatRatingText(displaySeries.rating);
+        const ratingCountText = formatRatingCountText(displaySeries.rating_count);
+        const heatText = formatHeatText(displaySeries);
+        const favText = formatFavoriteText(displaySeries.favorite_count);
+        const playText = formatPlayCountText(displaySeries.play_count);
+        return (
         <div className="hongguo-card episode-section">
           {/* 短剧元信息 */}
           <div className="series-header">
@@ -563,10 +596,46 @@ function HongguoDownload({ onNavigate, active = true }) {
               <div className="series-meta">
                 <h3 className="series-title">《{seriesData.series_title}》</h3>
                 <div className="series-tags">
-                  <span className="badge">{mediaSourceLabel(seriesData.series_id, mediaSources)}</span>
-                  <span className="badge">{t("共 ")}{t(seriesData.total)}{t(" 集")}</span>
-                  <span className="badge badge-secondary">{t("已选 ")}{t(selectedVids.size)}{t(" 集")}</span>
+                  <span className="badge">{t(mediaSourceLabel(seriesData.series_id, mediaSources))}</span>
+                  {(seriesData.upcoming || seriesData.total === 0) ? (
+                    <>
+                      <span className="badge-preview">{t(seriesData.preview_badge || '预告')}</span>
+                      {seriesData.schedule_text && <span className="badge badge-secondary">{t(seriesData.schedule_text)}</span>}
+                    </>
+                  ) : (
+                    <>
+                      <span className="badge">{t("共 ")}{t(seriesData.total)}{t(" 集")}</span>
+                      <span className="badge badge-secondary">{t("已选 ")}{t(selectedVids.size)}{t(" 集")}</span>
+                    </>
+                  )}
                 </div>
+                {(ratingText || heatText || favText || playText) && (
+                  <div className="series-metrics-bar">
+                    {ratingText && (
+                      <span className="series-metric-rating">
+                        <strong>★ {translateMetric(ratingText)}</strong>
+                        {ratingCountText && <small>{translateMetric(ratingCountText)}</small>}
+                      </span>
+                    )}
+                    {heatText && <span className="series-metric-item series-metric-heat">🔥 {translateMetric(heatText)}</span>}
+                    {favText && <span className="series-metric-item">{translateMetric(favText)}</span>}
+                    {playText && <span className="series-metric-item">{translateMetric(playText)}</span>}
+                  </div>
+                )}
+                <SeriesQuickActions
+                  seriesId={seriesData.series_id}
+                  title={seriesData.series_title}
+                  cover={seriesData.cover}
+                  upcoming={seriesData.upcoming === true || seriesData.total === 0 || !seriesData.episodes?.length}
+                  showLocalFavorite
+                  showAccountFollow
+                  showAccountReserve={seriesData.upcoming === true || seriesData.total === 0 || !seriesData.episodes?.length}
+                  className="browse-drawer-quick-actions"
+                  onFeedback={(text, type) => {
+                    if (type === 'error') { setErrorMsg(text); setSuccessMsg(''); }
+                    else { setSuccessMsg(text); setErrorMsg(''); }
+                  }}
+                />
                 <div className="series-description">
                   <h4>{t("剧情简介")}</h4>
                   {description ? <>
@@ -747,6 +816,12 @@ function HongguoDownload({ onNavigate, active = true }) {
           />
 
           {/* 筛选与操作栏 */}
+          {(seriesData.upcoming || !seriesData.episodes?.length) ? (
+            <div className="alert alert-info" role="status" style={{ marginTop: 12 }}>
+              {t("该剧尚未上线，暂无可播放或可下载的分集；可使用上方的「收藏」「追更(账号)」「预约(账号)」提前关注。")}
+            </div>
+          ) : (
+            <>
           <div className="controls-row">
             <div className="select-buttons">
               <button className="btn-chip" onClick={handleSelectAll}>{t("全选")}</button>
@@ -798,8 +873,11 @@ function HongguoDownload({ onNavigate, active = true }) {
               );
             })}
           </div>
+            </>
+          )}
         </div>
-      )}
+        );
+      })()}
     </div>
   );
 }

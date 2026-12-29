@@ -1,6 +1,28 @@
 <!-- 9.8 released; historical credits retained. -->
 # 贡献者与问题反馈致谢
 
+## 10.5.5 社区多语系翻译完善致谢（2026-12-28）
+
+- **[@aslanphan](https://github.com/aslanphan)**：提交 [PR #316](https://github.com/jackotom/hongguo-drama/pull/316)，补齐 10.5.x 越南语词条与模板（新增 66 条、统一 22 条用词），并让预告片 `schedule_text`/`note` 与 `人预约`/`人在看` 计数接入多语系本地化（英/繁同步补齐）。
+
+## 10.4.9 社区多语系翻译完善致谢（2026-12-27）
+
+- **[@aslanphan](https://github.com/aslanphan)**：提交 [PR #310](https://github.com/jackotom/hongguo-drama/pull/310)，补齐越南语界面运行时拼接报错与文字导出多片段翻译模板，并补充服务端剧集标签与新版报错词条及回归测试。
+
+## 10.4.5 社区搜索与多语系文档贡献致谢（2026-12-26）
+
+- **[@wangxi73](https://github.com/wangxi73)**：提交 [PR #303](https://github.com/jackotom/hongguo-drama/pull/303)，接入红果同系列剧集接口与 `lynx_data` 系列/其他版本卡片解析，实现搜索与续作查询自动展开同系列全部季度并按季序连续展示；合并记录保留其原始提交。
+- **[@aslanphan](https://github.com/aslanphan)**：提交 [PR #304](https://github.com/jackotom/hongguo-drama/pull/304)，新增越南语主页文档 `README_VI.md` 与多语系入口链接，并补齐 10.4.2 新增提示文案的越南语翻译。
+
+## 10.4.2 社区多语系界面贡献致谢（2026-12-25）
+
+- **[@aslanphan](https://github.com/aslanphan)**：提交 [PR #301](https://github.com/jackotom/hongguo-drama/pull/301)，新增越南语（Tiếng Việt）界面与完整翻译词典/模板、系统语系自动识别、macOS/托盘/原生弹窗与新集通知本地化、热度与计数格式化、嵌套报错翻译及多处组件遗漏翻译补齐。
+
+## 10.4 社区贡献与问题反馈致谢（2026-12-25）
+
+- **[@Wong-Harry](https://github.com/Wong-Harry)**：提交 [PR #299](https://github.com/jackotom/hongguo-drama/pull/299)，为 NAS Web/API 新增账号密码与 7 天 `HttpOnly; SameSite=Strict` 会话 Cookie 登录（支持与 `HONGGUO_TOKEN` 双模式平滑兼容、持久化密钥与退出轮换防复活、`Basic` 鉴权、日志脱敏与完整测试）；合并记录保留其 3 个原始提交。
+- **[@boomanjing](https://github.com/boomanjing)**：提交 [Issue #300](https://github.com/jackotom/hongguo-drama/issues/300)，建议在导航/分类栏新增官方「新剧」分类，推动 10.4 补齐「新剧」分类与「新剧榜」。
+
 ## 10.2.7 社区贡献与问题反馈致谢（2026-12-24）
 
 - **[@xixu-me](https://github.com/xixu-me)**：提交 [PR #293](https://github.com/jackotom/hongguo-drama/pull/293)，移除 `package.json` 中提前递增的 `build.buildVersion` 并补充 macOS `Info.plist` 的 `CFBundleVersion` 一致性校验，修复 Homebrew Cask 误判版本并跳过升级的问题；合并记录保留其原始提交。

@@ -84,6 +84,45 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('source-pack-status', listener);
     return () => ipcRenderer.removeListener('source-pack-status', listener);
   },
+  // AI 与本机 Agent 播放诊断自愈、本地受控桥接、策略导入与去重上传
+  aiDetectEngines: () => ipcRenderer.invoke('ai-detect-engines'),
+  aiGetConfig: () => ipcRenderer.invoke('ai-get-config'),
+  aiSaveConfig: payload => ipcRenderer.invoke('ai-save-config', payload),
+  aiTestEngine: draft => ipcRenderer.invoke('ai-test-engine', draft),
+  aiDiagnoseStrategy: options => ipcRenderer.invoke('ai-diagnose-strategy', options),
+  aiCancelDiagnose: () => ipcRenderer.invoke('ai-diagnose-cancel'),
+  onAiDiagnoseProgress: cb => {
+    const listener = (_event, progress) => cb(progress);
+    ipcRenderer.on('ai-diagnose-progress', listener);
+    return () => ipcRenderer.removeListener('ai-diagnose-progress', listener);
+  },
+  strategyTestCandidate: payload => ipcRenderer.invoke('strategy-test-candidate', payload),
+  strategyApplyOverride: payload => ipcRenderer.invoke('strategy-apply-override', payload),
+  strategyRestoreOfficial: () => ipcRenderer.invoke('strategy-restore-official'),
+  strategyGetWorkspace: () => ipcRenderer.invoke('strategy-get-workspace'),
+  strategyBuildExternalPrompt: options => ipcRenderer.invoke('strategy-build-external-prompt', options),
+  strategySaveCustom: payload => ipcRenderer.invoke('strategy-save-custom', payload),
+  strategyDeleteCustom: id => ipcRenderer.invoke('strategy-delete-custom', id),
+  strategyParseImport: input => ipcRenderer.invoke('strategy-parse-import', input),
+  strategyPickImportFile: () => ipcRenderer.invoke('strategy-pick-import-file'),
+  strategyCheckDuplicate: payload => ipcRenderer.invoke('strategy-check-duplicate', payload),
+  strategyUpload: payload => ipcRenderer.invoke('strategy-upload', payload),
+  strategyGetPendingDraft: () => ipcRenderer.invoke('strategy-get-pending-draft'),
+  strategyDismissPendingDraft: () => ipcRenderer.invoke('strategy-dismiss-pending-draft'),
+  localBridgeStatus: () => ipcRenderer.invoke('local-bridge-status'),
+  localBridgeStart: () => ipcRenderer.invoke('local-bridge-start'),
+  localBridgeStop: () => ipcRenderer.invoke('local-bridge-stop'),
+  localBridgeRotateToken: () => ipcRenderer.invoke('local-bridge-rotate-token'),
+  onStrategyDraftReceived: cb => {
+    const listener = (_event, draft) => cb(draft);
+    ipcRenderer.on('strategy-draft-received', listener);
+    return () => ipcRenderer.removeListener('strategy-draft-received', listener);
+  },
+  onLocalBridgeStatus: cb => {
+    const listener = (_event, status) => cb(status);
+    ipcRenderer.on('local-bridge-status', listener);
+    return () => ipcRenderer.removeListener('local-bridge-status', listener);
+  },
   checkAppUpdate: () => ipcRenderer.invoke('check-app-update'),
   openAppUpdate: () => ipcRenderer.invoke('open-app-update'),
   openDownloadPage: () => ipcRenderer.invoke('open-download-page'),
@@ -173,6 +212,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   cancelTranscodeForPlayback: (payload) => ipcRenderer.invoke('cancel-transcode-for-playback', payload),
   compatCacheStatus: () => ipcRenderer.invoke('compat-cache-status'),
   clearCompatCache: () => ipcRenderer.invoke('clear-compat-cache'),
+  appCacheStatus: () => ipcRenderer.invoke('app-cache-status'),
+  clearAppCache: (target = 'all') => ipcRenderer.invoke('clear-app-cache', target),
   decodeCapability: () => ipcRenderer.invoke('decode-capability'),
   onTranscodeProgress: (cb) => {
     const listener = (_e, data) => cb(data);
@@ -207,6 +248,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
   browseCategories: () => ipcRenderer.invoke('browse-categories'),
   browseList: (options) => ipcRenderer.invoke('browse-list', options),
+  getNewDramaRecommendations: (options) => ipcRenderer.invoke('new-dramas-recommend', options),
+  getNewDramaCalendar: (options) => ipcRenderer.invoke('new-dramas-calendar', options),
+  getNewDramaReservations: (options) => ipcRenderer.invoke('new-dramas-reservations', options),
   playSeries: (payload) => ipcRenderer.invoke('play-series', payload),
   // 独立播放窗口：同时观看多部短剧
   openPlayerWindow: (payload) => ipcRenderer.invoke('open-player-window', payload),
@@ -251,7 +295,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // 红果账号
   setProgressSync: (accountId, enabled) => ipcRenderer.invoke('set-progress-sync', accountId, enabled),
-  uploadLocalHistory: (accountId) => ipcRenderer.invoke('upload-local-history', accountId),
+  uploadLocalHistory: (accountId, options) => (
+    options === undefined
+      ? ipcRenderer.invoke('upload-local-history', accountId)
+      : ipcRenderer.invoke('upload-local-history', accountId, options)
+  ),
   onAccountProgress: (cb) => {
     const listener = (_event, data) => cb(data);
     ipcRenderer.on('account-progress', listener);
@@ -302,6 +350,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getFfmpegStatus: () => ipcRenderer.invoke('get-ffmpeg-status'),
   inspectMergeSeries: (seriesId) => ipcRenderer.invoke('inspect-merge-series', seriesId),
   mergeSeries: (seriesId, outputName, options) => ipcRenderer.invoke('merge-series', seriesId, outputName, options),
+  mergeSeriesBatch: (seriesIds, options) => ipcRenderer.invoke('merge-series-batch', seriesIds, options),
+  cancelMergeBatch: () => ipcRenderer.invoke('cancel-merge-batch'),
+  getMergeBatchStatus: () => ipcRenderer.invoke('get-merge-batch-status'),
+  onMergeBatchProgress: (cb) => {
+    const listener = (_e, data) => cb(data);
+    ipcRenderer.on('merge-batch-progress', listener);
+    return () => ipcRenderer.removeListener('merge-batch-progress', listener);
+  },
   cancelMerge: (id) => ipcRenderer.invoke('cancel-merge', id),
   getMergeTasks: () => ipcRenderer.invoke('get-merge-tasks'),
   deleteMergeTask: (id) => ipcRenderer.invoke('delete-merge-task', id),
@@ -348,6 +404,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('storage-error', listener);
     return () => ipcRenderer.removeListener('storage-error', listener);
   },
+  retrySaveStore: () => ipcRenderer.invoke('retry-save-store'),
 
   // 网络代理
   getProxyStatus: () => ipcRenderer.invoke('get-proxy-status'),

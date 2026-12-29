@@ -125,14 +125,19 @@ function createSqliteStore(userDataDir, { filename = DB_FILENAME } = {}) {
     VALUES (?, ?, ?, ?, 0, '')
     ON CONFLICT(kind, target_id) DO UPDATE SET
       payload = excluded.payload,
-      created_at = excluded.created_at,
+      created_at = MAX(pending_sync.created_at + 1, excluded.created_at),
+      attempts = 0,
       last_error = ''
   `);
   const stmtListPendingAll = db.prepare('SELECT id, kind, target_id, payload, created_at, attempts, last_error FROM pending_sync ORDER BY created_at ASC');
   const stmtListPendingKind = db.prepare('SELECT id, kind, target_id, payload, created_at, attempts, last_error FROM pending_sync WHERE kind = ? ORDER BY created_at ASC');
   const stmtCountPending = db.prepare('SELECT COUNT(*) AS cnt FROM pending_sync');
   const stmtDeletePending = db.prepare('DELETE FROM pending_sync WHERE kind = ? AND target_id = ?');
-  const stmtFailPending = db.prepare('UPDATE pending_sync SET attempts = attempts + 1, last_error = ? WHERE kind = ? AND target_id = ?');
+  const stmtDeletePendingIfMatch = db.prepare('DELETE FROM pending_sync WHERE kind = ? AND target_id = ? AND created_at = ?');
+  const stmtFailPendingIfMatch = db.prepare('UPDATE pending_sync SET attempts = attempts + 1, last_error = ? WHERE kind = ? AND target_id = ? AND created_at = ?');
+  const stmtListDownloads = db.prepare('SELECT id, series_id, vid, vid_index, status, save_path, has_danmaku, has_comments, payload FROM downloads');
+  const stmtDeleteDownload = db.prepare('DELETE FROM downloads WHERE id = ?');
+  let downloadsSnapshotCache = null;
 
   const stmtUpsertDownload = db.prepare(`
     INSERT INTO downloads(id, series_id, vid, vid_index, status, save_path, has_danmaku, has_comments, updated_at, payload)
@@ -206,36 +211,93 @@ function createSqliteStore(userDataDir, { filename = DB_FILENAME } = {}) {
     });
   }
 
+  function downloadRowFingerprint(seriesId, vid, vidIndex, status, savePath, hasDanmaku, hasComments, payload) {
+    return JSON.stringify([seriesId, vid, vidIndex, status, savePath, hasDanmaku, hasComments, payload]);
+  }
+
+  function ensureDownloadsSnapshotCache() {
+    if (downloadsSnapshotCache) return downloadsSnapshotCache;
+    downloadsSnapshotCache = new Map();
+    for (const row of stmtListDownloads.all()) {
+      downloadsSnapshotCache.set(
+        String(row.id),
+        downloadRowFingerprint(
+          String(row.series_id || ''),
+          String(row.vid || ''),
+          Number(row.vid_index || 0),
+          String(row.status || ''),
+          String(row.save_path || ''),
+          Number(row.has_danmaku || 0),
+          Number(row.has_comments || 0),
+          String(row.payload || '{}'),
+        ),
+      );
+    }
+    return downloadsSnapshotCache;
+  }
+
   function syncDownloadsSnapshot(tasks) {
     if (closed || !Array.isArray(tasks)) return;
+    const cached = ensureDownloadsSnapshotCache();
+    const keepIds = new Set();
+    const toUpsert = [];
+    for (const t of tasks) {
+      if (!t?.id) continue;
+      const id = String(t.id);
+      if (keepIds.has(id)) continue;
+      keepIds.add(id);
+      const seriesId = String(t.hongguoInfo?.series_id || '');
+      const vid = String(t.hongguoInfo?.vid || '');
+      const vidIndex = Number(t.hongguoInfo?.vid_index || 0);
+      const status = String(t.status || '');
+      const savePath = String(t.savePath || '');
+      const hasDanmaku = t.hasDanmaku ? 1 : 0;
+      const hasComments = t.hasComments ? 1 : 0;
+      const payload = JSON.stringify({
+        id: t.id,
+        title: t.title || '',
+        filename: t.filename || '',
+        savePath,
+        status,
+        hasDanmaku: Boolean(t.hasDanmaku),
+        hasComments: Boolean(t.hasComments),
+      });
+      const fingerprint = downloadRowFingerprint(seriesId, vid, vidIndex, status, savePath, hasDanmaku, hasComments, payload);
+      if (cached.get(id) !== fingerprint) {
+        toUpsert.push({ id, seriesId, vid, vidIndex, status, savePath, hasDanmaku, hasComments, payload, fingerprint });
+      }
+    }
+    const toDelete = [];
+    for (const id of cached.keys()) {
+      if (!keepIds.has(id)) toDelete.push(id);
+    }
+    if (toUpsert.length === 0 && toDelete.length === 0) return;
+
     const now = Date.now();
     db.exec('BEGIN');
     try {
-      for (const t of tasks) {
-        if (!t?.id) continue;
+      for (const row of toUpsert) {
         stmtUpsertDownload.run(
-          String(t.id),
-          String(t.hongguoInfo?.series_id || ''),
-          String(t.hongguoInfo?.vid || ''),
-          Number(t.hongguoInfo?.vid_index || 0),
-          String(t.status || ''),
-          String(t.savePath || ''),
-          t.hasDanmaku ? 1 : 0,
-          t.hasComments ? 1 : 0,
+          row.id,
+          row.seriesId,
+          row.vid,
+          row.vidIndex,
+          row.status,
+          row.savePath,
+          row.hasDanmaku,
+          row.hasComments,
           now,
-          JSON.stringify({
-            id: t.id,
-            title: t.title || '',
-            filename: t.filename || '',
-            savePath: t.savePath || '',
-            status: t.status || '',
-            hasDanmaku: Boolean(t.hasDanmaku),
-            hasComments: Boolean(t.hasComments),
-          }),
+          row.payload,
         );
       }
+      for (const id of toDelete) {
+        stmtDeleteDownload.run(id);
+      }
       db.exec('COMMIT');
+      for (const row of toUpsert) cached.set(row.id, row.fingerprint);
+      for (const id of toDelete) cached.delete(id);
     } catch (error) {
+      downloadsSnapshotCache = null;
       try { db.exec('ROLLBACK'); } catch (_) {}
       throw error;
     }
@@ -276,14 +338,17 @@ function createSqliteStore(userDataDir, { filename = DB_FILENAME } = {}) {
     let synced = 0;
     let failed = 0;
     for (const item of items) {
+      if (closed) break;
       const handler = handlers[item.kind];
       if (typeof handler !== 'function') continue;
       try {
         await handler(item);
-        stmtDeletePending.run(item.kind, item.targetId);
+        if (closed) break;
+        stmtDeletePendingIfMatch.run(item.kind, item.targetId, item.createdAt);
         synced += 1;
       } catch (error) {
-        stmtFailPending.run(String(error?.message || '同步失败').slice(0, 200), item.kind, item.targetId);
+        if (closed) break;
+        stmtFailPendingIfMatch.run(String(error?.message || '同步失败').slice(0, 200), item.kind, item.targetId, item.createdAt);
         failed += 1;
       }
     }

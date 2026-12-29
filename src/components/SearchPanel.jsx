@@ -1,4 +1,4 @@
-import { t, useLanguage } from '../i18n';
+import { t, translateMetric, useLanguage } from '../i18n';
 import React, { useState, useRef, useEffect } from 'react';
 import './HongguoDownload.css';
 import { Search, Film, RefreshCw, ExternalLink } from './icons';
@@ -8,6 +8,7 @@ import { readSearchHistory, saveSearchTerm, removeSearchTerm, clearSearchHistory
 import useMediaSources from './useMediaSources';
 import { mediaSourceLabel } from './mediaSourcesModel.mjs';
 import { rankSearchResults, formatSearchRating, formatSearchHeat } from './searchRanking.mjs';
+import { formatFavoriteText, formatPlayCountText, formatEpisodeText } from './seriesMetrics.mjs';
 
 const SEARCH_SAFETY_TIMEOUT_MS = 25000;
 
@@ -99,8 +100,12 @@ function SearchPanel({ onSelectSeries, onViewSeries, onSwitchToInput, active = t
           if (version !== metricsVersion.current || !data?.success) continue;
           const patch = {};
           if (formatSearchRating(data.rating)) patch.rating = data.rating;
+          if (Number.isFinite(Number(data.rating_count)) && Number(data.rating_count) > 0) patch.rating_count = Number(data.rating_count);
+          if (typeof data.heat === 'string' && data.heat.trim()) patch.heat = data.heat.trim();
           if (Number.isFinite(Number(data.like_count)) && Number(data.like_count) > 0) patch.like_count = Number(data.like_count);
           if (Number.isFinite(Number(data.favorite_count)) && Number(data.favorite_count) > 0) patch.favorite_count = Number(data.favorite_count);
+          if (Number.isFinite(Number(data.play_count)) && Number(data.play_count) > 0) patch.play_count = Number(data.play_count);
+          if (Number.isFinite(Number(data.episode_count)) && Number(data.episode_count) > 0) patch.episode_count = Number(data.episode_count);
           if (Object.keys(patch).length) {
             setMetricsById(prev => ({ ...prev, [id]: patch }));
           }
@@ -325,14 +330,32 @@ function SearchPanel({ onSelectSeries, onViewSeries, onSwitchToInput, active = t
     }
   };
 
-  // 选中某部剧 -> 拉取完整分集 -> 交给下载页
+  // 选中某部剧 -> 拉取完整分集 -> 交给下载页（未上线预告剧集直接进入详情页以支持收藏/追更/预约）
   const pick = async (item, viewDetails = false) => {
     const request = ++requestVersion.current;
     pendingSearch.current = null;
     setLoading(false);
     setPickingId(item.series_id);
     setError('');
+    const buildUpcomingFallback = () => ({
+      series_id: String(item.series_id),
+      series_title: item.series_title,
+      cover: item.cover || '',
+      description: [item.description, item.intro, item.series_intro]
+        .find(value => typeof value === 'string' && value.trim())?.trim() || '',
+      total: 0,
+      episodes: [],
+      upcoming: true,
+      preview_badge: item.preview_badge || '预告',
+      schedule_text: item.schedule_text || '',
+      schedule_publish_time: item.schedule_publish_time || 0,
+      source: item.source || 'hongguo',
+    });
     try {
+      if (item.upcoming === true) {
+        await (viewDetails ? onViewSeries : onSelectSeries)(buildUpcomingFallback());
+        return;
+      }
       const res = await window.electronAPI.searchResolve(item.series_id, { contentType: item.content_type });
       if (request !== requestVersion.current) return;
       if (res && res.success && res.data) {
@@ -385,7 +408,11 @@ function SearchPanel({ onSelectSeries, onViewSeries, onSwitchToInput, active = t
       if (additions.length) {
         setResults(prev => {
           const map = new Map((prev || []).map(item => [`${item.source}:${item.series_id}`, item]));
-          for (const item of additions) map.set(`${item.source}:${item.series_id}`, item);
+          for (const item of additions) {
+            const key = `${item.source}:${item.series_id}`;
+            const existing = map.get(key);
+            map.set(key, existing ? { ...item, ...existing } : item);
+          }
           return rankSearchResults([...map.values()], kw);
         });
       }
@@ -518,6 +545,9 @@ function SearchPanel({ onSelectSeries, onViewSeries, onSwitchToInput, active = t
               const enriched = extra ? { ...extra, ...item } : item;
               const ratingText = formatSearchRating(enriched.rating);
               const heatText = formatSearchHeat(enriched);
+              const favText = formatFavoriteText(enriched.favorite_count);
+              const playText = formatPlayCountText(enriched.play_count);
+              const epText = formatEpisodeText(enriched);
               return (
               <div className="search-card-item" key={`${item.source}:${item.series_id}`}>
               <button
@@ -535,13 +565,16 @@ function SearchPanel({ onSelectSeries, onViewSeries, onSwitchToInput, active = t
                       <Film size={22} />
                     </div>
                   )}
+                  {epText && <span className="search-ep-badge">{t(epText)}</span>}
                 </div>
                 <div className="search-card-body">
                   <div className="search-card-title">{item.series_title}</div>
-                  {(ratingText || heatText) && (
+                  {(ratingText || heatText || favText || playText) && (
                     <div className="search-card-metrics">
-                      {ratingText && <span className="badge-rating" title={t("评分")}>★ {ratingText}</span>}
-                      {heatText && <span className="badge-heat" title={t("热度")}>{heatText}</span>}
+                      {ratingText && <span className="badge-rating" title={t("评分")}>★ {translateMetric(ratingText)}</span>}
+                      {heatText && <span className="badge-heat" title={t("热度")}>{translateMetric(heatText)}</span>}
+                      {favText && <span className="badge-metric" title={t("收藏")}>{translateMetric(favText)}</span>}
+                      {playText && <span className="badge-metric" title={t("播放")}>{translateMetric(playText)}</span>}
                     </div>
                   )}
                   <div className="search-card-sub">
@@ -549,7 +582,7 @@ function SearchPanel({ onSelectSeries, onViewSeries, onSwitchToInput, active = t
                       <>
                         <RefreshCw size={13} className="spin" />{t(" 正在拉取分集…")}</>
                     ) : (
-                      <><span className="badge">{mediaSourceLabel(item.source, mediaSources)}</span>{item.new_release && <span className="badge-new">{t(item.released_today ? '今日上新' : 'App 新剧')}</span>}{t(item.fuzzy ? '补搜结果 · 查看剧集' : item.relevance === 2 ? '剧情相关 · 查看剧集' : item.relevance > 2 ? '其他结果 · 查看剧集' : '查看剧集')}</>
+                      <><span className="badge">{t(mediaSourceLabel(item.source, mediaSources))}</span>{item.upcoming && <span className="badge-preview">{t(item.preview_badge || '预告')}</span>}{item.new_release && <span className="badge-new">{t(item.released_today ? '今日上新' : 'App 新剧')}</span>}{item.upcoming && item.schedule_text ? <span className="search-schedule-text">{t(item.schedule_text)}</span> : null}{t(item.upcoming ? '查看剧集' : item.fuzzy ? '补搜结果 · 查看剧集' : item.relevance === 2 ? '剧情相关 · 查看剧集' : item.relevance > 2 ? '其他结果 · 查看剧集' : '查看剧集')}</>
                     )}
                   </div>
                 </div>

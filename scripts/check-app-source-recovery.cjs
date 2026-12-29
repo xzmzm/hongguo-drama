@@ -19,6 +19,7 @@ function load(axios, { realDevice = false, getPlaybackDevice, registerPlaybackDe
       if (name === './sm3') return require('../src/native/sm3');
       if (name === './download-quality') return require('../src/native/download-quality');
       if (name === './source-policy') return require('../src/native/source-policy');
+      if (name === './upstream-probe') return require('../src/native/upstream-probe');
       if (name === './request-signal') return require('../src/native/request-signal');
       if (name === './playback-v5') return require('../src/native/playback-v5');
       if (name === './playback-signature') return require('../src/native/playback-signature');
@@ -134,13 +135,13 @@ function row(definition, width, height, suffix) {
         device_id: String(100 + ++registrations), iid: String(200 + registrations), cdid: 'fixture',
       }) });
     await assert.rejects(unavailable.fetchAppPlayUrl(vid), error => status === 200 ? error.code === 'EMPTY_RESPONSE' : error.status === status);
-    assert.equal(calls, status === 200 ? 15 : 1, 'the V8 circuit-break probe remains bounded; HTTP rejection must not retry');
+    assert.equal(calls, status === 200 ? 16 : 1, 'the V8 circuit-break probe remains bounded; HTTP rejection must not retry');
     assert.equal(registrations, status === 200 ? 2 : 1);
   }
   let cooldownCalls = 0;
   await assert.rejects(load(async () => { cooldownCalls++; return { status: 200, headers: {}, data: '' }; },
     { getPlaybackDevice: async () => identities[0] }).fetchAppPlayUrl(vid), error => error.code === 'EMPTY_RESPONSE');
-  assert.equal(cooldownCalls, 15, 'empty responses use one bounded V8 circuit-break probe');
+  assert.equal(cooldownCalls, 16, 'empty responses use one bounded V8 circuit-break probe');
   let clock = Date.now(), slowCalls = 0;
   const slowRegistration = load(async config => {
     slowCalls++;

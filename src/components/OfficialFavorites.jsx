@@ -1,4 +1,4 @@
-import { t, useLanguage, getLanguage } from '../i18n';
+import { t, translateMetric, useLanguage, getLanguage } from '../i18n';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Folder, Play, RefreshCw, X } from './icons';
 import {
@@ -8,13 +8,14 @@ import {
   mergeFolderFavorites,
   sortOfficialFavorites,
 } from './officialFavoritesModel.mjs';
+import { formatRatingText, formatHeatText, formatFavoriteText, formatPlayCountText } from './seriesMetrics.mjs';
 import './AccountManagement.css';
 
 /**
  * 官方「我的 → 收藏」（红果账号云端书架 + 官方收藏夹）。
  * 独立组件，供「收藏与上新」页嵌入；与本机收藏（localLibrary）是两套数据。
  */
-export default function OfficialFavorites({ active = true, onCountChange, onNavigate }) {
+export default function OfficialFavorites({ active = true, onCountChange, onNavigate, onOpenDetail }) {
   useLanguage();
   const [account, setAccount] = useState(null);
   const [favorites, setFavorites] = useState([]);
@@ -322,7 +323,14 @@ export default function OfficialFavorites({ active = true, onCountChange, onNavi
         </span>
         <span className="account-history-copy">
           <strong>{row.series_title}{parsed ? ` · ${t(parsed)}` : ''}</strong>
-          <small>{folderNames.length ? `${folderNames.join(' / ')} · ` : `${t("书架")} · `}{row.total ? t(`共 ${row.total} 集`) : t('集数未知')}</small>
+          <small>{[
+            folderNames.length ? folderNames.join(' / ') : t('书架'),
+            row.total ? t(`共 ${row.total} 集`) : t('集数未知'),
+            formatRatingText(row.rating) ? `★ ${translateMetric(formatRatingText(row.rating))}` : '',
+            formatHeatText(row) ? translateMetric(formatHeatText(row)) : '',
+            formatFavoriteText(row.favorite_count) ? translateMetric(formatFavoriteText(row.favorite_count)) : '',
+            formatPlayCountText(row.play_count) ? translateMetric(formatPlayCountText(row.play_count)) : '',
+          ].filter(Boolean).join(' · ')}</small>
           {row.intro && <span className="official-favorite-intro">{row.intro}</span>}
           <small>{t(row.collectedAt ? new Date(row.collectedAt).toLocaleString(getLanguage(), { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '收藏时间未知')}</small>
         </span>
@@ -340,6 +348,13 @@ export default function OfficialFavorites({ active = true, onCountChange, onNavi
         <button type="button" className="btn btn-outline btn-sm official-favorite-remove" disabled={!!busyRow} onClick={() => removeFavorite(row)}>
           <X size={14} />{t(busyRow === row.series_id ? '处理中…' : '取消收藏')}
         </button>
+        {onOpenDetail && (
+          <button type="button" className="btn btn-outline btn-sm" disabled={!!busyRow}
+            aria-label={t(`查看《${row.series_title}》详情`)}
+            onClick={() => onOpenDetail({ series_id: row.series_id, series_title: row.series_title, cover: row.cover || '', description: row.intro || '' })}>
+            {t("详情")}
+          </button>
+        )}
       </div>
     </li>;
   };
